@@ -42,8 +42,19 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.6"
+local VERSION = "0.3.7"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
+
+-- Communication timeouts (v0.3.7). All HTTP here is
+-- synchronous, so every timeout is time the UI cannot react.
+-- Probes (status, reconnect, state file) get 1s: a live LAN
+-- host answers in milliseconds. Commands get 2s. Before
+-- v0.3.7 every request used 3s and a disconnected poll still
+-- tried status + direct in sequence (up to ~6s blocked per
+-- 5s cycle), which made the whole UI crawl once the link
+-- dropped.
+local PROBE_TIMEOUT = 1
+local OP_TIMEOUT = 2
 
 -- Type scale (v0.3.3, astroframe-inspired): one nominal size
 -- per tier, used on every screen. Buttons in the same grid
@@ -243,6 +254,11 @@ function Frame:init()
     self.remote_id = nil
     self.connected = false
     self.conn_msg = "未接続"
+    -- Consecutive communication failures; drives the
+    -- reconnect backoff (Logic.poll_delay). Reset on any
+    -- successful cycle.
+    self.fail_streak = 0
+    self.poll_timer = nil
     self.datetime = nil -- Stellarium local datetime table
     self.timerate = nil
     self.prev_rate = 1
@@ -395,19 +411,40 @@ function Frame:_cancel_timers()
     self.timers = {}
 end
 
+function Frame:_poll_delay()
+    return Logic.poll_delay(
+        self.settings:get("poll_interval") or 5,
+        self.fail_streak)
+end
+
 function Frame:_schedule_poll()
-    local interval = self.settings:get("poll_interval") or 5
-    self:_schedule(interval, function()
-        if self.settings:active() then
-            self:_refresh_state()
-        end
-        self:_schedule_poll()
-    end)
+    if self.poll_timer then return end
+    self.poll_timer = self:_schedule(self:_poll_delay(),
+        function()
+            self.poll_timer = nil
+            if self.settings:active() then
+                self:_refresh_state()
+            end
+            self:_schedule_poll()
+        end)
+end
+
+-- Re-arm the poll timer so a changed fail_streak (disconnect
+-- detected by a send, manual refresh, host switch) takes
+-- effect immediately instead of after the old interval.
+function Frame:_restart_poll()
+    if self.poll_timer then
+        UIManager:unschedule(self.poll_timer)
+        self.timers[self.poll_timer] = nil
+        self.poll_timer = nil
+    end
+    if not self.closed then self:_schedule_poll() end
 end
 
 function Frame:close()
     if self.closed then return end
     self.closed = true
+    self.poll_timer = nil
     self:_cancel_timers()
     self:_restore_frontlight()
     self:_stop_keep_awake()
@@ -417,6 +454,7 @@ end
 
 function Frame:onCloseWidget()
     self.closed = true
+    self.poll_timer = nil
     self:_cancel_timers()
     self:_restore_frontlight()
     self:_stop_keep_awake()
@@ -430,7 +468,25 @@ function Frame:_host()
     return self.settings:active()
 end
 
-function Frame:_connect()
+-- An HTTP error status means the host answered; only a
+-- transport failure (timeout, refused, unreachable) counts
+-- as a disconnect. In particular a 404 for the state file
+-- just means Stellarium has not written it yet.
+local function is_transport_error(err)
+    if err == nil then return false end
+    return tostring(err):match("^HTTP %d") == nil
+end
+
+function Frame:_mark_disconnected(msg)
+    self.connected = false
+    self.conn_msg = msg
+    self.fail_streak = self.fail_streak + 1
+    if not self.closed then
+        UIManager:setDirty(self, "ui")
+    end
+end
+
+function Frame:_reset_sky_diagnostics()
     -- A new connection may apply the Japanese defaults once
     -- again; stale diagnostics from another host must not
     -- trigger or mask that.
@@ -439,33 +495,57 @@ function Frame:_connect()
     self.sky_apply_sent = false
     self.sky_verify_readbacks = 0
     self.sky_missing_suspected = false
+end
+
+-- One lightweight reconnect probe (v0.3.7): a single
+-- new_remote_id request with the short probe timeout. This
+-- also re-registers after an iscserv restart (registrations
+-- are cleared then; the same IP gets the same ID back).
+-- On failure nothing else is attempted this cycle and the
+-- caller backs off. On success the connect-time work runs
+-- once: diagnostics reset, star label fetch, full state
+-- refresh (which may still find 8090 down and disconnect
+-- again, with backoff).
+function Frame:_try_reconnect()
     local host = self:_host()
     if not host then
         self.connected = false
         self.conn_msg = "ホスト未登録"
         UIManager:setDirty(self, "ui")
-        return
+        return false
     end
-    local id, err = Client.new_remote_id(host.host, host.port_info)
-    if id then
-        self.remote_id = id
-        self.connected = true
-        self.conn_msg = "接続中"
-    elseif err == "exceeded" then
-        self.remote_id = nil
-        self.connected = false
-        self.conn_msg = "リモート9台超過"
-    else
-        self.remote_id = nil
-        self.connected = false
-        self.conn_msg = "未接続（8091不通）"
-        logger.warn("iscremote new_remote_id failed:", err)
+    local id, err = Client.new_remote_id(host.host,
+        host.port_info, PROBE_TIMEOUT)
+    if not id then
+        if err == "exceeded" then
+            self.remote_id = nil
+            self:_mark_disconnected("リモート9台超過")
+        else
+            self:_mark_disconnected("未接続（8091不通）")
+            logger.warn("iscremote reconnect probe failed:",
+                err)
+        end
+        return false
     end
+    self.remote_id = id
+    self.connected = true
+    self.conn_msg = "接続中"
+    self.fail_streak = 0
+    self:_reset_sky_diagnostics()
     UIManager:setDirty(self, "ui")
-    if self.connected then
-        self:_fetch_star_labels()
-        self:_refresh_state()
-    end
+    self:_fetch_star_labels()
+    self:_refresh_connected()
+    return self.connected
+end
+
+-- Explicit connect (startup, host switch/add, manual
+-- refresh, back from settings): probe immediately,
+-- ignoring the current backoff, then re-arm polling with
+-- whatever interval the result implies.
+function Frame:_connect()
+    self.fail_streak = 0
+    self:_try_reconnect()
+    self:_restart_poll()
 end
 
 -- Star label ids are generated on the host at startup / mode
@@ -475,7 +555,7 @@ function Frame:_fetch_star_labels()
     local host = self:_host()
     if not host then return false end
     local text = Client.state_file(host.host, host.port_info,
-        "_tmp_starLabels.isc.txt")
+        "_tmp_starLabels.isc.txt", PROBE_TIMEOUT)
     if not text then
         logger.warn("iscremote star labels fetch failed")
         return false
@@ -489,43 +569,78 @@ function Frame:_fetch_star_labels()
     return true
 end
 
--- Fetch status (8090) and constellation flags (direct + 8091).
--- Any failure keeps the previous display values but marks the
--- connection state honestly; nothing here may raise.
+-- Poll entry point. While disconnected this is only the
+-- single reconnect probe above; the backoff interval is
+-- applied by _schedule_poll from fail_streak. While
+-- connected it is the full state refresh.
 function Frame:_refresh_state()
+    if not self:_host() then return end
+    if not self.connected or not self.remote_id then
+        local ok, err = pcall(self._try_reconnect, self)
+        if not ok then
+            logger.warn("iscremote reconnect failed:", err)
+            self:_mark_disconnected("未接続")
+        end
+        return
+    end
+    self:_refresh_connected()
+end
+
+-- Fetch status (8090) and constellation flags (direct +
+-- 8091). The first transport failure aborts the cycle:
+-- before v0.3.7 the remaining requests were still attempted
+-- with 3s timeouts each, so a dropped link blocked the UI
+-- for most of every poll cycle. Nothing here may raise.
+function Frame:_refresh_connected()
     local host = self:_host()
     if not host then return end
     local ok, err = pcall(function()
-        local body = Client.status(host.host, host.port_stel)
-        if body then
-            local st = Logic.parse_status(body)
-            if st.datetime then self.datetime = st.datetime end
-            if st.timerate ~= nil then
-                self.timerate = st.timerate
-                if st.timerate ~= 0 then
-                    self.prev_rate = st.timerate
-                end
+        local body, serr = Client.status(host.host,
+            host.port_stel, PROBE_TIMEOUT)
+        if not body then
+            if is_transport_error(serr) then
+                self:_mark_disconnected("未接続（8090不通）")
             end
-            if not self.connected and self.remote_id then
-                self.connected = true
-                self.conn_msg = "接続中"
-            end
-        elseif self.connected then
-            self.connected = false
-            self.conn_msg = "未接続（8090不通）"
+            return
         end
+        local st = Logic.parse_status(body)
+        if st.datetime then self.datetime = st.datetime end
+        if st.timerate ~= nil then
+            self.timerate = st.timerate
+            if st.timerate ~= 0 then
+                self.prev_rate = st.timerate
+            end
+        end
+        self.connected = true
+        self.conn_msg = "接続中"
+        self.fail_streak = 0
         if self.remote_id then
             self.seq = self.seq + 1
-            local sent = Client.direct(host.host, host.port_stel,
-                Commands.state_query(self.remote_id, self.seq))
-            if sent then
-                -- Give Stellarium a moment to write the file.
-                local text = Client.state_file(host.host,
-                    host.port_info,
-                    Commands.state_filename(self.remote_id))
-                if text then
-                    self:_apply_state_file(text)
+            local sent, derr = Client.direct(host.host,
+                host.port_stel,
+                Commands.state_query(self.remote_id, self.seq),
+                OP_TIMEOUT)
+            if not sent then
+                if is_transport_error(derr) then
+                    self:_mark_disconnected(
+                        "未接続（8090不通）")
                 end
+                return
+            end
+            local text, ferr = Client.state_file(host.host,
+                host.port_info,
+                Commands.state_filename(self.remote_id),
+                PROBE_TIMEOUT)
+            if text then
+                self:_apply_state_file(text)
+            elseif is_transport_error(ferr) then
+                -- 8090 answered but 8091 did not: treat as
+                -- disconnected so the probe/backoff path
+                -- takes over instead of paying this timeout
+                -- every cycle. An HTTP error (file not
+                -- written yet) is not a disconnect.
+                self:_mark_disconnected("未接続（8091不通）")
+                return
             end
         end
     end)
@@ -660,6 +775,24 @@ end
 -- Send one whitelisted command, then re-read the state. The tapped
 -- button is inverted first and the blocking request runs after a
 -- short delay so the inversion actually paints.
+-- While disconnected a tap must not queue a long connection
+-- wait (v0.3.7): reject immediately as not sent, without
+-- applying the assumed-state update, so the display keeps
+-- showing the last known state. Returns true when rejected.
+function Frame:_reject_if_disconnected()
+    if self.connected and self.remote_id then
+        return false
+    end
+    self.pressed = nil
+    UIManager:show(InfoMessage:new{
+        text = "未接続のため送信していません。\n"
+            .. "再接続後に操作してください。",
+        timeout = 2,
+    })
+    UIManager:setDirty(self, "ui")
+    return true
+end
+
 function Frame:_send(code, assumed_update)
     local host = self:_host()
     if not host then
@@ -668,16 +801,18 @@ function Frame:_send(code, assumed_update)
         })
         return
     end
+    if self:_reject_if_disconnected() then return end
     if assumed_update then
         assumed_update()
     end
     UIManager:setDirty(self, "ui")
     self:_schedule(0.15, function()
-        local body, err = Client.direct(host.host, host.port_stel, code)
+        local body, err = Client.direct(host.host,
+            host.port_stel, code, OP_TIMEOUT)
         self.pressed = nil
         if not body then
-            self.connected = false
-            self.conn_msg = "送信失敗"
+            self:_mark_disconnected("送信失敗（未接続）")
+            self:_restart_poll()
             logger.warn("iscremote direct failed:", err)
             UIManager:show(InfoMessage:new{
                 text = "送信に失敗しました\n" .. tostring(err),
@@ -702,6 +837,7 @@ function Frame:_send_steps(steps, assumed_update)
         return
     end
     if not steps or #steps == 0 then return end
+    if self:_reject_if_disconnected() then return end
     if assumed_update then assumed_update() end
     UIManager:setDirty(self, "ui")
     self:_schedule(0.15, function()
@@ -710,10 +846,12 @@ function Frame:_send_steps(steps, assumed_update)
             local body, err
             if step.run then
                 body, err = Client.run_script(
-                    host.host, host.port_stel, step.run)
+                    host.host, host.port_stel, step.run,
+                    OP_TIMEOUT)
             else
                 body, err = Client.direct(
-                    host.host, host.port_stel, step.direct)
+                    host.host, host.port_stel, step.direct,
+                    OP_TIMEOUT)
             end
             if not body then
                 failed = err
@@ -722,8 +860,8 @@ function Frame:_send_steps(steps, assumed_update)
         end
         self.pressed = nil
         if failed then
-            self.connected = false
-            self.conn_msg = "送信失敗"
+            self:_mark_disconnected("送信失敗（未接続）")
+            self:_restart_poll()
             logger.warn("iscremote step failed:", failed)
             UIManager:show(InfoMessage:new{
                 text = "送信に失敗しました\n"
@@ -931,10 +1069,13 @@ function Frame:_action(id)
                 end)
         end
     elseif id == "refresh" then
-        if not self.remote_id then
+        if not self.connected or not self.remote_id then
+            -- Manual refresh probes immediately, ignoring
+            -- the reconnect backoff.
             self:_connect()
         else
             self:_refresh_state()
+            self:_restart_poll()
         end
     elseif id == "settings" then
         self.tab = "settings"
@@ -942,7 +1083,7 @@ function Frame:_action(id)
     elseif id == "back" then
         self.tab = "general"
         UIManager:setDirty(self, "full")
-        if not self.remote_id and self:_host() then
+        if not self.connected and self:_host() then
             self:_connect()
         end
     elseif id == "close" then
@@ -988,6 +1129,7 @@ end
 -- Star labels need the host label ids; fetch lazily if the
 -- connect-time fetch missed, and say so honestly if unavailable.
 function Frame:_send_star(name, target)
+    if self:_reject_if_disconnected() then return end
     if not self.star_label_ids then self:_fetch_star_labels() end
     local steps = Commands.star_label_steps(
         self.star_label_ids, name, target)
@@ -1007,6 +1149,7 @@ function Frame:_send_star(name, target)
 end
 
 function Frame:_send_star_group(season)
+    if self:_reject_if_disconnected() then return end
     local stars = Data.SEASONS[season].stars
     local all_on = true
     for _, star in ipairs(stars) do
@@ -1040,6 +1183,7 @@ function Frame:_send_star_group(season)
 end
 
 function Frame:_send_solar_off()
+    if self:_reject_if_disconnected() then return end
     if not self.star_label_ids then self:_fetch_star_labels() end
     self:_send_steps(
         Commands.solar_off_steps(self.star_label_ids), function()
@@ -1190,6 +1334,9 @@ function Frame:_buttons()
             { "ホストIP", host and host.host or "未登録" },
             { "Kindle IP", kindle_ip() or "不明" },
             { "接続", self.conn_msg },
+            { "再接続", self.connected and "--"
+                or string.format("約%d秒間隔で試行",
+                    self:_poll_delay()) },
             { "リモートID", self.remote_id
                 and tostring(self.remote_id) or "--" },
             { "スカイカルチャー",
@@ -1669,10 +1816,16 @@ function Frame:paintTo(bb, x, y)
         -- smaller percent all share centre_y; the two
         -- same-size texts also share their baseline (same y).
         local centre_y = L.status_h / 2
-        local left_text = string.format("%s  %s  %s",
-            self.connected and "●" or "○",
-            Logic.format_display(self.datetime),
-            Logic.format_rate(self.timerate))
+        -- While disconnected say so in words instead of
+        -- showing a stale datetime as if it were live.
+        local left_text
+        if self.connected then
+            left_text = string.format("●  %s  %s",
+                Logic.format_display(self.datetime),
+                Logic.format_rate(self.timerate))
+        else
+            left_text = "○  " .. self.conn_msg
+        end
         local left_d = measure_text(left_text, font_size, true)
         local line_y = math.floor(centre_y - left_d.h / 2)
         draw_text(bb, left_text, math.floor(28 * L.s), line_y,
@@ -1739,6 +1892,7 @@ function Frame:paintTo(bb, x, y)
                 { "日本式スカイカルチャーを既定とし、接続時に自動適用する。", false },
                 { "ホストに未導入の場合は設定のステータスに表示される。", false },
                 { "自己アップデートは設定の「アップデート確認」から行う。", false },
+                { "切断中は自動で再接続を試み、操作は送信されない。", false },
                 { "閉じる場合は一般または設定タブの×アイコンを押す。", false },
             }
             local hx = math.floor(48 * L.s)
@@ -1925,7 +2079,7 @@ function Frame:_settings_action(id)
         self.remote_id = nil
         self.connected = false
         self.conn_msg = "未接続"
-        self:_connect()
+        self:_connect() -- resets backoff, probes at once
         UIManager:setDirty(self, "full")
     elseif id == "host_add" then
         self:_add_host_dialog()
@@ -1944,6 +2098,8 @@ function Frame:_settings_action(id)
                     self.remote_id = nil
                     self.connected = false
                     self.conn_msg = "未接続"
+                    self.fail_streak = 0
+                    self:_restart_poll()
                     UIManager:setDirty(self, "full")
                 end,
             })
@@ -2046,10 +2202,10 @@ function Frame:_connection_test()
     UIManager:show(InfoMessage:new{
         text = "接続テスト中…", timeout = 2 })
     self:_schedule(0.3, function()
-        local ok_info, err_info =
-            Client.info_test(host.host, host.port_info)
-        local body, err_stel =
-            Client.status(host.host, host.port_stel)
+        local ok_info, err_info = Client.info_test(
+            host.host, host.port_info, PROBE_TIMEOUT)
+        local body, err_stel = Client.status(
+            host.host, host.port_stel, PROBE_TIMEOUT)
         local lines = {
             "ホスト: " .. host.name .. " (" .. host.host .. ")",
             string.format("8091 Info Server: %s",
@@ -2061,7 +2217,7 @@ function Frame:_connection_test()
         }
         UIManager:show(InfoMessage:new{
             text = table.concat(lines, "\n") })
-        if ok_info and not self.remote_id then
+        if ok_info and body and not self.connected then
             self:_connect()
         end
     end)

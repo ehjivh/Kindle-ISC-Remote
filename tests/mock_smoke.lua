@@ -101,9 +101,16 @@ package.preload["ui/uimanager"] = function()
         close = function() end,
         setDirty = function() end,
         scheduleIn = function(_, delay, fn)
-            scheduled[#scheduled + 1] = fn
+            scheduled[#scheduled + 1] =
+                { delay = delay, fn = fn }
         end,
-        unschedule = function() end,
+        unschedule = function(_, fn)
+            for i = #scheduled, 1, -1 do
+                if scheduled[i].fn == fn then
+                    table.remove(scheduled, i)
+                end
+            end
+        end,
     }
 end
 package.preload["logger"] = function()
@@ -169,8 +176,13 @@ assert(frame.state_source == "一部実測")
 frame:_apply_state_file("Seq,4\nFlagLines,false\n")
 assert(frame.assumed.lines == true, "stale file rejected")
 
--- Tap on the lines button (network will fail fast to a dead host
--- only when scheduled callbacks run; we do not run them here).
+-- Tap on the lines button while connected (network will
+-- fail fast to a dead host only when scheduled callbacks
+-- run; we do not run them here). Since v0.3.7 a tap while
+-- disconnected is rejected without changing assumed state,
+-- which is exercised at the end of this file.
+frame.connected = true
+frame.remote_id = 1
 frame:paintTo(bb, 0, 0)
 local target
 for _, b in ipairs(frame._buttons_cache) do
@@ -383,6 +395,104 @@ frame:paintTo(bb, 0, 0)
 print("warning:", sp.warning)
 print("status rows:", #sp.rows, sp.rows[6][1], sp.rows[6][2])
 frame.tab = "general"
+
+-- v0.3.7: disconnect -> single short probe -> exponential
+-- backoff -> reconnect; taps while disconnected send
+-- nothing and do not change assumed state.
+local Client = require("isc_client")
+local calls = {}
+Client.new_remote_id = function(_, _, timeout)
+    calls[#calls + 1] = { "id", timeout }
+    return nil, "timeout"
+end
+Client.status = function(_, _, timeout)
+    calls[#calls + 1] = { "status", timeout }
+    return nil, "timeout"
+end
+Client.direct = function()
+    calls[#calls + 1] = { "direct" }
+    return nil, "timeout"
+end
+Client.state_file = function()
+    calls[#calls + 1] = { "file" }
+    return nil, "timeout"
+end
+frame.connected = false
+frame.remote_id = 1
+frame.fail_streak = 0
+frame:_refresh_state()
+assert(#calls == 1 and calls[1][1] == "id"
+    and calls[1][2] == 1,
+    "disconnected poll is one 1s probe only")
+assert(not frame.connected and frame.fail_streak == 1,
+    "probe failure counted")
+assert(frame:_poll_delay() == 5, "backoff streak1 = 5s")
+frame:_refresh_state()
+assert(frame.fail_streak == 2
+    and frame:_poll_delay() == 10, "backoff streak2 = 10s")
+frame:_refresh_state()
+assert(frame:_poll_delay() == 20, "backoff streak3 = 20s")
+frame:_refresh_state()
+assert(frame:_poll_delay() == 30, "backoff capped at 30s")
+local ncalls = #calls
+local lines_before = frame.assumed.lines
+frame:_action("lines")
+assert(#calls == ncalls,
+    "tap while disconnected sends nothing")
+assert(frame.assumed.lines == lines_before,
+    "tap while disconnected keeps assumed state")
+-- Reconnect: probe succeeds, connect-time work runs once,
+-- full refresh restores measured state and normal polling.
+Client.new_remote_id = function() return 1 end
+Client.status = function()
+    return '{"local":"2026-12-17T20:00:00","timerate":0}'
+end
+Client.direct = function() return "ok" end
+Client.state_file = function(_, _, name)
+    if name:find("starLabels") then
+        return "Vega.ja,11\n"
+    end
+    return "Seq," .. frame.seq
+        .. "\nFlagLines,true\nFlagLabels,false"
+        .. "\nFlagBoundaries,false\nFlagArt,false"
+        .. "\nSkyCulture,japanese_misato-art"
+        .. "\nFlagIsolateSelected,false\n"
+end
+frame:_refresh_state()
+assert(frame.connected and frame.fail_streak == 0,
+    "reconnect restores connected state")
+assert(frame:_poll_delay() == 5,
+    "reconnect restores normal poll interval")
+assert(frame.assumed.lines == true,
+    "reconnect refresh applies measured state")
+assert(frame.star_label_ids
+    and frame.star_label_ids["Vega.ja"] == 11,
+    "reconnect refetches star labels")
+-- Disconnect during a connected poll: status failure must
+-- abort the cycle (no direct/state-file attempts).
+local direct_calls = 0
+Client.direct = function()
+    direct_calls = direct_calls + 1
+    return "ok"
+end
+Client.status = function() return nil, "timeout" end
+frame:_refresh_state()
+assert(not frame.connected and direct_calls == 0,
+    "status failure aborts poll cycle")
+assert(frame.fail_streak == 1, "disconnect starts backoff")
+frame.fail_streak = 3
+frame:_restart_poll()
+assert(scheduled[#scheduled].delay == 20,
+    "poll timer armed with backoff delay")
+frame.tab = "settings"
+frame:paintTo(bb, 0, 0)
+local rmap = {}
+for _, row in ipairs(frame._status_panel_cache.rows) do
+    rmap[row[1]] = row[2]
+end
+assert(rmap["再接続"] and rmap["再接続"]:find("20"),
+    "settings panel shows reconnect interval")
+print("disconnect/backoff/reconnect transition ok")
 
 frame:close()
 print("rotation after close:", screen:getRotationMode())

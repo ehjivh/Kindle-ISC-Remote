@@ -10,7 +10,11 @@ sink is created per request: reusing one across redirects fails
 
 local Client = {}
 
-Client.TIMEOUT = 3 -- seconds
+Client.TIMEOUT = 3 -- seconds, default for a single request
+-- Short timeout for liveness probes / reconnect attempts
+-- (v0.3.7): on a LAN a live host answers in milliseconds, so
+-- 1s is generous, and a dead host must not freeze the UI.
+Client.PROBE_TIMEOUT = 1
 
 local function request(url, opts)
     opts = opts or {}
@@ -131,9 +135,10 @@ function Client.base(host, port)
 end
 
 -- GET 8091/new_remote_id -> id 1..9, or nil + "exceeded"/error.
-function Client.new_remote_id(host, port_info)
+function Client.new_remote_id(host, port_info, timeout)
     local body, err = Client.get(
-        Client.base(host, port_info) .. "/new_remote_id")
+        Client.base(host, port_info) .. "/new_remote_id",
+        timeout)
     if not body then
         return nil, err
     end
@@ -144,40 +149,44 @@ function Client.new_remote_id(host, port_info)
     return id
 end
 
-function Client.info_test(host, port_info)
-    local body, err = Client.get(Client.base(host, port_info) .. "/")
+function Client.info_test(host, port_info, timeout)
+    local body, err = Client.get(
+        Client.base(host, port_info) .. "/", timeout)
     if not body then
         return false, err
     end
     return true
 end
 
-function Client.status(host, port_stel)
+function Client.status(host, port_stel, timeout)
     return Client.get(
-        Client.base(host, port_stel) .. "/api/main/status")
+        Client.base(host, port_stel) .. "/api/main/status",
+        timeout)
 end
 
-function Client.direct(host, port_stel, code)
+function Client.direct(host, port_stel, code, timeout)
     return Client.post_form(
         Client.base(host, port_stel) .. "/api/scripts/direct",
-        { { "code", code } })
+        { { "code", code } }, timeout)
 end
 
 -- POST /api/scripts/run for an ISC .ssc on the host
 -- (exec_ssc_on_server form: id=interstellar-console/<file>).
-function Client.run_script(host, port_stel, filename)
+function Client.run_script(host, port_stel, filename, timeout)
     if type(filename) ~= "string"
         or not filename:match("^[%w%._%-]+%.ssc$") then
         return nil, "invalid script name"
     end
     return Client.post_form(
         Client.base(host, port_stel) .. "/api/scripts/run",
-        { { "id", "interstellar-console/" .. filename } })
+        { { "id", "interstellar-console/" .. filename } },
+        timeout)
 end
 
-function Client.state_file(host, port_info, filename)
+function Client.state_file(host, port_info, filename, timeout)
     return Client.get(
-        Client.base(host, port_info) .. "/" .. filename)
+        Client.base(host, port_info) .. "/" .. filename,
+        timeout)
 end
 
 return Client

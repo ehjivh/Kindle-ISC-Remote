@@ -318,4 +318,28 @@ function Logic.parse_star_labels(text)
     return out
 end
 
+--------------------------------------------------------------------------
+-- Reconnect backoff (v0.3.7)
+--
+-- While disconnected the poll cycle is a single short probe;
+-- the interval doubles after each consecutive failure so the
+-- UI is not blocked by repeated connection attempts, and is
+-- capped so reconnect (and the top-bar clock) lag stays
+-- bounded. fail_streak 0 (connected) polls at the base
+-- interval; streak 1 -> base, 2 -> 2x, 3 -> 4x, ... capped.
+--------------------------------------------------------------------------
+
+Logic.POLL_DELAY_CAP = 30 -- seconds
+
+function Logic.poll_delay(base, fail_streak, cap)
+    base = tonumber(base) or 5
+    if base <= 0 then base = 5 end
+    cap = tonumber(cap) or Logic.POLL_DELAY_CAP
+    local streak = tonumber(fail_streak) or 0
+    if streak <= 0 then return base end
+    local delay = base * 2 ^ (streak - 1)
+    if delay > cap then delay = cap end
+    return delay
+end
+
 return Logic

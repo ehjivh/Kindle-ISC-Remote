@@ -30,7 +30,7 @@ for _, fn in ipairs({ "compare_versions", "parse_release",
     "format_rate", "valid_host", "strip_za", "battery_fill",
     "parse_star_labels",
     "japanese_defaults_needed",
-    "sky_culture_missing_suspected" }) do
+    "sky_culture_missing_suspected", "poll_delay" }) do
     check("Logic." .. fn .. " defined", type(Logic[fn]) == "function")
 end
 for _, fn in ipairs({ "lines", "labels", "boundaries", "art",
@@ -312,6 +312,17 @@ eq("solar off script", sol_off[#sol_off - 1].run,
     "unsetSolarSystemLightPollution.ssc")
 check("solar off hides sun label",
     sol_off[1].direct:find("setLabelShow%(20,false%)") ~= nil)
+
+-- Reconnect backoff (v0.3.7): base while connected, then
+-- doubling per consecutive failure, capped at 30s.
+eq("poll delay connected", Logic.poll_delay(5, 0), 5)
+eq("poll delay streak1", Logic.poll_delay(5, 1), 5)
+eq("poll delay streak2", Logic.poll_delay(5, 2), 10)
+eq("poll delay streak3", Logic.poll_delay(5, 3), 20)
+eq("poll delay capped", Logic.poll_delay(5, 4), 30)
+eq("poll delay cap holds", Logic.poll_delay(5, 20), 30)
+eq("poll delay bad base", Logic.poll_delay(nil, 2), 10)
+eq("poll delay custom cap", Logic.poll_delay(5, 10, 60), 60)
 
 if failures > 0 then
     print(string.format("%d failure(s)", failures))
