@@ -42,7 +42,7 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.3"
+local VERSION = "0.3.4"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 -- Type scale (v0.3.3, astroframe-inspired): one nominal size
@@ -57,7 +57,7 @@ local TYPE = {
     tab = 34,
     large = 36,
     grid = 30,
-    heading = 22,
+    heading = 30, -- same as grid buttons (v0.3.4)
     setting = 30,
     bottom = 34,
 }
@@ -769,6 +769,16 @@ function Frame:_action(id)
                 self.ext.light_pollution = target
                 self.ext.landscape = true
             end)
+    elseif id == "light_pollution_off" then
+        -- Explicit light-pollution OFF (v0.3.4), separate from
+        -- the 光害・太陽系 toggle whose assumed state may not
+        -- match the host. GUI: unsetLightPollution.ssc +
+        -- setLandscape.ssc.
+        self:_send_steps(
+            Commands.light_pollution_steps(false), function()
+                self.ext.light_pollution = false
+                self.ext.landscape = true
+            end)
     elseif id == "solar_off" then
         self:_send_solar_off()
     elseif id:match("^star_%a+_%d+$") then
@@ -1025,6 +1035,7 @@ function Frame:_buttons()
     local bottom_h = math.floor(96 * s)
     local buttons = {}
     local headings = {}
+    local status_panel = nil
     local function add(id, label, x, y, bw, bh, active, kind)
         buttons[#buttons + 1] = {
             id = id, label = label, x = x, y = y, w = bw, h = bh,
@@ -1063,24 +1074,26 @@ function Frame:_buttons()
     local e = self.ext
 
     if self.tab == "settings" then
-        local y = content_y
+        -- astroframe-style split (v0.3.4): settings on the
+        -- left, current status panel on the right.
+        local left_w = math.floor(content_w * 0.52)
+        local panel_x = margin + left_w + math.floor(56 * s)
+        local panel_w = w - margin - panel_x
         local hosts = self.settings:get("hosts")
-        -- hosts + fixed rows must fit the content area; the
-        -- sky-culture warning row appears only when suspected
-        local nrows = #hosts + 6
-            + (self.sky_missing_suspected and 1 or 0)
+        local nrows = #hosts + 3
         local row_h = math.min(math.floor(92 * s),
             math.floor((content_h - gap * (nrows - 1)) / nrows))
+        local y = content_y
         local _, active_i = self.settings:active()
         for i, host in ipairs(hosts) do
             add("host_" .. i,
                 (i == active_i and "● " or "○ ")
                     .. host.name .. "  ("
                     .. host.host .. ")",
-                margin, y, content_w, row_h, i == active_i)
+                margin, y, left_w, row_h, i == active_i)
             y = y + row_h + gap
         end
-        local col_w = math.floor((content_w - gap) / 2)
+        local col_w = math.floor((left_w - gap) / 2)
         add("host_add", "ホスト追加", margin, y, col_w, row_h)
         add("host_delete", "選択中ホストを削除",
             margin + col_w + gap, y, col_w, row_h)
@@ -1097,32 +1110,33 @@ function Frame:_buttons()
             .. (self.settings:get("rotation") == "counter"
                 and "反時計回り" or "時計回り"),
             margin + col_w + gap, y, col_w, row_h)
-        y = y + row_h + gap
-        -- Current status (v0.3.2): everything that used to be
-        -- diagnostics, under an explicit heading row.
+        -- Status panel (painted, not buttons): label/value
+        -- rows like astroframe's device information.
         local host = self:_host()
-        add("status_head", "現在のステータス",
-            margin, y, content_w, row_h, true)
-        y = y + row_h + gap
-        add("status1", string.format("ホスト: %s  %s  ID: %s",
-            host and host.name or "未登録",
-            self.conn_msg,
-            self.remote_id and tostring(self.remote_id) or "--"),
-            margin, y, content_w, row_h)
-        y = y + row_h + gap
-        add("status2", string.format(
-            "スカイカルチャー: %s  星座表示: %s  isolate: %s",
-            self.sky_culture or "不明",
-            self.state_source,
-            self.isolate_selected == nil and "不明"
-                or (self.isolate_selected and "ON" or "OFF")),
-            margin, y, content_w, row_h)
-        if self.sky_missing_suspected then
-            y = y + row_h + gap
-            add("status3", "日本式スカイカルチャーがホストに"
-                .. "未導入の可能性（ISCのセットアップが必要）",
-                margin, y, content_w, row_h)
-        end
+        local rows = {
+            { "ホスト", host and host.name or "未登録" },
+            { "接続", self.conn_msg },
+            { "リモートID", self.remote_id
+                and tostring(self.remote_id) or "--" },
+            { "スカイカルチャー",
+                self.sky_culture or "不明" },
+            { "星座表示", self.state_source },
+            { "isolate", self.isolate_selected == nil
+                and "不明"
+                or (self.isolate_selected and "ON" or "OFF") },
+            { "iscremote", "v" .. VERSION },
+        }
+        status_panel = {
+            x = panel_x, y = content_y, w = panel_w,
+            divider_x = margin + left_w
+                + math.floor(28 * s),
+            rows = rows,
+            warning = self.sky_missing_suspected
+                and "日本式スカイカルチャーがホストに"
+                    .. "未導入の可能性"
+                    .. "（ISCのセットアップが必要）"
+                or nil,
+        }
     elseif self.tab == "general" and self.general_page == 1 then
         local left_w = math.floor((content_w - gap) * 0.52)
         local right_x = margin + left_w + gap
@@ -1143,9 +1157,12 @@ function Frame:_buttons()
         add("labels", "星座名  " .. (a.labels and "ON" or "OFF"),
             margin, y, left_w, row_h, a.labels)
         y = y + row_h + gap
+        local lp_w = math.floor((left_w - gap) * 0.62)
         add("light_pollution", "光害・太陽系  "
             .. (e.light_pollution and "ON" or "OFF"),
-            margin, y, left_w, row_h, e.light_pollution)
+            margin, y, lp_w, row_h, e.light_pollution)
+        add("light_pollution_off", "光害OFF",
+            margin + lp_w + gap, y, left_w - lp_w - gap, row_h)
         y = y + row_h + gap
         add("tg_solar_show", "太陽系  "
             .. (e.solar_show and "ON" or "OFF"),
@@ -1302,12 +1319,12 @@ function Frame:_buttons()
             top_w, top_h)
         add("const_zodiac", "黄道12",
             right_x + top_w + gap, content_y, top_w, top_h)
-        local g2 = math.floor(8 * s)
+        local g2 = math.floor(6 * s)
         local head_font = math.floor(TYPE.heading * s)
         -- Heading row must clear the glyph height with room
         -- for the rule below: at least 1.4x the font size
         -- (32*s for a 26*s font overlapped on device, v0.3.1).
-        local head_h = math.floor(head_font * 1.7)
+        local head_h = math.floor(head_font * 1.6)
         local const_items, aster_items, star_items = {}, {}, {}
         for i, c in ipairs(season.constellations) do
             const_items[#const_items + 1] = {
@@ -1356,7 +1373,7 @@ function Frame:_buttons()
               cols = group_cols(const_items, 4) },
             { head = "アステリズム", items = aster_items,
               cols = group_cols(aster_items, 4) },
-            { head = "恒星（一等星）", items = star_items,
+            { head = "恒星", items = star_items,
               cols = group_cols(star_items, 5) },
         }
         local total_rows = 0
@@ -1376,6 +1393,11 @@ function Frame:_buttons()
             headings[#headings + 1] = {
                 text = g.head, x = right_x, y = y2,
                 w = right_w, h = head_h, font = head_font,
+                group = g.items[1] and g.items[1].kind
+                    == "constellation" and "grid_const"
+                    or g.items[1] and g.items[1].kind
+                        == "asterism" and "grid_aster"
+                    or "grid_star",
             }
             y2 = y2 + head_h + g2
             local gh = unit_h * g.rows + g2 * (g.rows - 1)
@@ -1395,31 +1417,39 @@ function Frame:_buttons()
         end
     end
 
-    -- Bottom bar. Refresh is an icon button (v0.3.1); the
-    -- freed width goes to the other buttons.
+    -- Bottom bar. Refresh and close are small icon buttons
+    -- (close iconised in v0.3.4: a wide 閉じる button was too
+    -- easy to hit by mistake during a show; the confirmation
+    -- dialog stays). Freed width goes to the page button.
     local by = h - bottom_h - margin
     local icon_w = math.floor(112 * s)
     if self.tab == "general" then
-        local rest = content_w - icon_w - gap * 2
-        local page_w = math.floor(rest * 0.52)
+        local page_w = content_w - icon_w * 2 - gap * 2
         add("general_page",
             self.general_page == 1
                 and "一般 2ページ目へ" or "一般 1ページ目へ",
             margin, by, page_w, bottom_h)
         add("refresh", "", margin + page_w + gap, by,
             icon_w, bottom_h, false, "icon")
-        add("close", "閉じる",
-            margin + page_w + gap + icon_w + gap, by,
-            rest - page_w, bottom_h)
+        add("close", "", w - margin - icon_w, by,
+            icon_w, bottom_h, false, "close_icon")
     else
         add("refresh", "", margin, by, icon_w, bottom_h,
             false, "icon")
-        add("close", "閉じる", margin + icon_w + gap, by,
-            content_w - icon_w - gap, bottom_h)
+        add("close", "", w - margin - icon_w, by,
+            icon_w, bottom_h, false, "close_icon")
     end
-    self:_assign_group_fonts(buttons, s)
+    local groups = self:_assign_group_fonts(buttons, s)
+    -- Heading text is the same size as its group's buttons
+    -- (v0.3.4 instruction).
+    for _, hd in ipairs(headings) do
+        if groups[hd.group] then
+            hd.font = groups[hd.group].font
+        end
+    end
     return buttons, { w = w, h = h, s = s,
-        status_h = status_h, headings = headings }
+        status_h = status_h, headings = headings,
+        status_panel = status_panel }
 end
 
 -- Classify a button into a type tier + grid group. Buttons in
@@ -1430,8 +1460,10 @@ end
 local function button_group(b, tab)
     local id = b.id
     if id:sub(1, 4) == "tab_" then return "tab", "tab" end
-    if b.kind == "icon" then return nil, nil end
-    if id == "close" or id == "general_page" then
+    if b.kind == "icon" or b.kind == "close_icon" then
+        return nil, nil
+    end
+    if id == "general_page" then
         return "bottom", "bottom"
     end
     if tab == "settings" then return "setting", "setting" end
@@ -1501,7 +1533,9 @@ function Frame:_assign_group_fonts(buttons, s)
             self._group_font_cache[key] = size
         end
         for _, b in ipairs(g.items) do b.font = size end
+        g.font = size
     end
+    return groups
 end
 
 -- Circular-arrow refresh icon, drawn (not a font glyph, so it
@@ -1527,6 +1561,17 @@ local function draw_refresh_icon(bb, cx, cy, r, color, s)
     end
 end
 
+-- X close icon, drawn like the refresh icon.
+local function draw_close_icon(bb, cx, cy, r, color, s)
+    local dot = math.max(3, math.floor(8 * s))
+    for i = -r, r, 3 do
+        bb:paintRect(math.floor(cx + i - dot / 2),
+            math.floor(cy + i - dot / 2), dot, dot, color)
+        bb:paintRect(math.floor(cx + i - dot / 2),
+            math.floor(cy - i - dot / 2), dot, dot, color)
+    end
+end
+
 function Frame:paintTo(bb, x, y)
     local ok, err = pcall(function()
         local theme = self:_theme()
@@ -1547,17 +1592,29 @@ function Frame:paintTo(bb, x, y)
             Logic.format_rate(self.timerate)),
             math.floor(28 * L.s), line_y, font_size, true,
             theme.fg)
+        -- Right cluster: Kindle clock (HH:MM, distinct from
+        -- the Stellarium datetime on the left), battery icon
+        -- and a smaller percent, vertically aligned (v0.3.4).
+        local clock = os.date("%H:%M")
+        local small_font = math.floor((TYPE.status - 6) * L.s)
+        local clock_d = measure_text(clock, font_size, true)
+        local pct = capacity and string.format("%d%%%s",
+            capacity, charging and " 充電中" or "") or ""
+        local pct_d = measure_text(pct, small_font, true)
+        local icon_w = math.floor(64 * L.s)
+        local icon_h = math.floor(32 * L.s)
+        local nub_w = math.floor(6 * L.s)
+        local pct_x = L.w - math.floor(28 * L.s) - pct_d.w
+        local icon_x = pct_x - math.floor(14 * L.s)
+            - nub_w - icon_w
+        local clock_x = icon_x - math.floor(28 * L.s)
+            - clock_d.w
+        draw_text(bb, clock, clock_x, line_y, font_size,
+            true, theme.fg)
         if capacity then
-            local pct = string.format("%d%%%s", capacity,
-                charging and " 充電中" or "")
-            local pct_d = measure_text(pct, font_size, true)
-            local icon_w = math.floor(64 * L.s)
-            local icon_h = math.floor(32 * L.s)
-            local nub_w = math.floor(6 * L.s)
-            local pct_x = L.w - math.floor(28 * L.s) - pct_d.w
-            local icon_x = pct_x - math.floor(14 * L.s)
-                - nub_w - icon_w
-            local icon_y = line_y + math.floor(6 * L.s)
+            -- Battery sits a little lower than before so its
+            -- centre matches the percent text centre.
+            local icon_y = line_y + math.floor(14 * L.s)
             bb:paintBorder(icon_x, icon_y, icon_w, icon_h,
                 math.max(2, math.floor(3 * L.s)), theme.fg)
             bb:paintRect(icon_x + icon_w,
@@ -1570,11 +1627,9 @@ function Frame:paintTo(bb, x, y)
                     icon_y + math.floor(4 * L.s), fill_w,
                     icon_h - math.floor(8 * L.s), theme.fg)
             end
-            -- Percent sits a little higher than the datetime
-            -- baseline, aligned with the battery icon.
             draw_text(bb, pct, pct_x,
-                line_y - math.floor(6 * L.s), font_size, true,
-                theme.fg)
+                icon_y + math.floor((icon_h - pct_d.h) / 2),
+                small_font, true, theme.fg)
         end
         bb:paintRect(0, L.status_h, L.w, math.max(1,
             math.floor(2 * L.s)), theme.line)
@@ -1586,14 +1641,78 @@ function Frame:paintTo(bb, x, y)
             bb:paintRect(hd.x, hd.y + math.floor(6 * L.s),
                 math.max(3, math.floor(6 * L.s)),
                 hd.h - math.floor(16 * L.s), theme.fg)
+            -- Text sits high in the heading row so the rule
+            -- below never crosses the glyphs (v0.3.4: the
+            -- line overlapped the text on device).
             draw_text(bb, hd.text, hd.x + math.floor(18 * L.s),
-                hd.y + math.max(0,
-                    math.floor((hd.h - hd_dimen.h) / 2)
-                        - math.floor(4 * L.s)),
+                hd.y + math.max(0, math.floor(
+                    (hd.h - hd_dimen.h) / 2)
+                    - math.floor(10 * L.s)),
                 hd.font, true, theme.fg)
             bb:paintRect(hd.x, hd.y + hd.h - math.max(1,
                 math.floor(2 * L.s)), hd.w, math.max(1,
                 math.floor(2 * L.s)), theme.line)
+        end
+        -- Settings status panel (right side, v0.3.4),
+        -- astroframe device-information style: heading,
+        -- label left / value right rows, vertical divider.
+        if L.status_panel then
+            local sp = L.status_panel
+            self._status_panel_cache = sp
+            local head_font = math.floor(TYPE.grid * L.s)
+            local row_font = math.floor(TYPE.setting * L.s)
+            local row_h = math.floor(64 * L.s)
+            bb:paintRect(sp.divider_x, sp.y,
+                math.max(2, math.floor(2 * L.s)),
+                row_h * (#sp.rows + 1), theme.line)
+            local hd_d = measure_text("現在のステータス",
+                head_font, true)
+            draw_text(bb, "現在のステータス", sp.x,
+                sp.y + math.max(0,
+                    math.floor((row_h - hd_d.h) / 2)),
+                head_font, true, theme.fg)
+            local yy = sp.y + row_h
+            for _, row in ipairs(sp.rows) do
+                local ld = measure_text(row[1], row_font,
+                    false)
+                draw_text(bb, row[1], sp.x,
+                    yy + math.max(0,
+                        math.floor((row_h - ld.h) / 2)),
+                    row_font, false, theme.sub)
+                local vd = measure_text(row[2], row_font,
+                    true)
+                local vsize = row_font
+                while vd.w > sp.w * 0.58 and vsize > 14 do
+                    vsize = vsize - 2
+                    vd = measure_text(row[2], vsize, true)
+                end
+                draw_text(bb, row[2], sp.x + sp.w - vd.w,
+                    yy + math.max(0,
+                        math.floor((row_h - vd.h) / 2)),
+                    vsize, true, theme.fg)
+                bb:paintRect(sp.x, yy + row_h
+                    - math.max(1, math.floor(2 * L.s)),
+                    sp.w, math.max(1, math.floor(2 * L.s)),
+                    theme.line)
+                yy = yy + row_h
+            end
+            if sp.warning then
+                local warn_font = math.floor(24 * L.s)
+                local half = math.ceil(#sp.warning / 2)
+                -- split at a UTF-8 boundary near the middle
+                while half < #sp.warning
+                    and sp.warning:byte(half + 1) >= 128
+                    and sp.warning:byte(half + 1) < 192 do
+                    half = half + 1
+                end
+                draw_text(bb, sp.warning:sub(1, half), sp.x,
+                    yy + math.floor(8 * L.s), warn_font,
+                    true, theme.fg)
+                draw_text(bb, sp.warning:sub(half + 1), sp.x,
+                    yy + math.floor(8 * L.s)
+                        + math.floor(warn_font * 1.6),
+                    warn_font, true, theme.fg)
+            end
         end
         -- Buttons
         for _, b in ipairs(buttons) do
@@ -1606,6 +1725,10 @@ function Frame:paintTo(bb, x, y)
             if b.kind == "icon" then
                 draw_refresh_icon(bb, b.x + b.w / 2,
                     b.y + b.h / 2, math.floor(26 * L.s), fg,
+                    L.s)
+            elseif b.kind == "close_icon" then
+                draw_close_icon(bb, b.x + b.w / 2,
+                    b.y + b.h / 2, math.floor(24 * L.s), fg,
                     L.s)
             else
                 -- b.font is the shared group size computed in
@@ -1706,9 +1829,6 @@ function Frame:_settings_action(id)
                 end,
             })
         end
-    elseif id == "status_head" or id == "status1"
-        or id == "status2" or id == "status3" then
-        -- status display only
     elseif id == "conn_test" then
         self:_connection_test()
     elseif id == "update" then

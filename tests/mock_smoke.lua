@@ -270,12 +270,23 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
     end
     assert(group_font.grid_const and group_font.grid_aster
         and group_font.grid_star and group_font.large
-        and group_font.tab and group_font.bottom,
+        and group_font.tab,
         tab .. " all groups present")
-    print(tab, "fonts const/aster/star/large/tab/bottom:",
+    print(tab, "fonts const/aster/star/large/tab:",
         group_font.grid_const, group_font.grid_aster,
         group_font.grid_star, group_font.large,
-        group_font.tab, group_font.bottom)
+        group_font.tab)
+    -- v0.3.4: close is a small icon button at the right edge
+    assert(seen["close"].kind == "close_icon"
+        and seen["close"].w < 200
+        and seen["close"].x > 1200, tab .. " close icon")
+    -- v0.3.4: heading font equals its grid group font, and
+    -- the star heading is plain 恒星
+    for _, hd in ipairs(heads) do
+        assert(hd.font == group_font[hd.group],
+            tab .. " heading font = group font: " .. hd.text)
+    end
+    assert(heads[3].text == "恒星", tab .. " star heading")
     print(tab, "seasonal layout ok")
 end
 frame.tab = "general"
@@ -284,7 +295,10 @@ frame:paintTo(bb, 0, 0)
 local gseen = {}
 for _, b in ipairs(frame._buttons_cache) do gseen[b.id] = b end
 assert(gseen["light_pollution"] and gseen["tg_solar_show"]
-    and gseen["solar_off"], "general light/solar buttons")
+    and gseen["solar_off"] and gseen["light_pollution_off"],
+    "general light/solar buttons incl. light-pollution OFF")
+assert(gseen["close"].kind == "close_icon"
+    and gseen["close"].w < 200, "general close icon")
 do
     local gf = {}
     for _, b in ipairs(frame._buttons_cache) do
@@ -304,15 +318,24 @@ frame.tab = "settings"
 frame:paintTo(bb, 0, 0)
 local sseen = {}
 for _, b in ipairs(frame._buttons_cache) do sseen[b.id] = b end
-assert(sseen["status_head"] and sseen["status1"]
-    and sseen["status2"] and sseen["status3"],
-    "settings status block + warning")
 assert(not sseen["update_url"],
     "update URL setting removed")
 assert(not sseen["sky_culture_jp"],
     "manual sky-culture switch button removed")
-print("warning:", sseen["status3"].label)
-print("status:", sseen["status2"].label)
+-- v0.3.4: settings left, status panel right
+local sp = frame._status_panel_cache
+assert(sp and sp.x > 800 and #sp.rows >= 7,
+    "settings status panel on right")
+assert(sp.warning, "status panel warning present")
+for _, b in ipairs(frame._buttons_cache) do
+    if b.id:sub(1, 4) ~= "tab_" and b.id ~= "refresh"
+        and b.id ~= "close" then
+        assert(b.x + b.w <= sp.divider_x,
+            "settings button on left: " .. b.id)
+    end
+end
+print("warning:", sp.warning)
+print("status rows:", #sp.rows, sp.rows[4][1], sp.rows[4][2])
 frame.tab = "general"
 
 frame:close()
