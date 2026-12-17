@@ -215,12 +215,32 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
     -- v0.3.1: group kinds + markers distinguish the three
     assert(seen["const_" .. tab .. "_1"].kind
         == "constellation", tab .. " constellation kind")
+    -- v0.3.2: no ＊/★ marks; groups separated by headings
     assert(seen["ast_" .. tab .. "_1"].kind == "asterism"
-        and seen["ast_" .. tab .. "_1"].label:sub(1, 3)
-            == "＊", tab .. " asterism mark")
+        and not seen["ast_" .. tab .. "_1"].label:find("＊", 1, true),
+        tab .. " asterism without mark")
     assert(seen["star_" .. tab .. "_1"].kind == "star"
-        and seen["star_" .. tab .. "_1"].label:sub(1, 3)
-            == "★", tab .. " star mark")
+        and not seen["star_" .. tab .. "_1"].label:find("★", 1, true),
+        tab .. " star without mark")
+    -- Heading rows: height at least 1.4x font, and no overlap
+    -- with the buttons below (v0.3.1 overlapped on device).
+    local heads = frame._headings_cache
+    assert(heads and #heads == 3, tab .. " three headings")
+    for _, hd in ipairs(heads) do
+        assert(hd.h >= hd.font * 1.4,
+            tab .. " heading height " .. hd.h
+                .. " vs font " .. hd.font)
+        for _, b in ipairs(frame._buttons_cache) do
+            local overlap = b.x < hd.x + hd.w
+                and hd.x < b.x + b.w
+                and b.y < hd.y + hd.h and hd.y < b.y + b.h
+            assert(not overlap, tab .. " heading " .. hd.text
+                .. " overlaps " .. b.id)
+        end
+        print(tab, "heading", hd.text, "h", hd.h,
+            "font", hd.font, "ratio",
+            string.format("%.2f", hd.h / hd.font))
+    end
     assert(seen["refresh"].kind == "icon"
         and seen["refresh"].w < 200, tab .. " refresh icon")
     assert(seen["stars_" .. tab .. "_all"], tab .. " stars all")
@@ -237,12 +257,15 @@ frame.tab = "settings"
 frame:paintTo(bb, 0, 0)
 local sseen = {}
 for _, b in ipairs(frame._buttons_cache) do sseen[b.id] = b end
-assert(sseen["diag1"] and sseen["diag2"]
-    and sseen["diag3"], "settings diagnostics + warning")
+assert(sseen["status_head"] and sseen["status1"]
+    and sseen["status2"] and sseen["status3"],
+    "settings status block + warning")
+assert(not sseen["update_url"],
+    "update URL setting removed")
 assert(not sseen["sky_culture_jp"],
     "manual sky-culture switch button removed")
-print("warning:", sseen["diag3"].label)
-print("diagnostics:", sseen["diag2"].label)
+print("warning:", sseen["status3"].label)
+print("status:", sseen["status2"].label)
 frame.tab = "general"
 
 frame:close()

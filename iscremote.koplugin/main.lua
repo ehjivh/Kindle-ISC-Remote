@@ -1,5 +1,7 @@
 --[[--
 Kindle ISC Remote -- handheld remote for Interstellar Console.
+Copyright (C) 2026 Misato Observatory
+License: GNU General Public License version 3 (see LICENSE).
 
 Landscape (D-01), dark by default. Talks to Stellarium Remote
 Control (8090) and the ISC Info Server (8091) on the LAN; no
@@ -40,7 +42,7 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.1"
+local VERSION = "0.3.2"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 local DEFAULTS = {
@@ -50,7 +52,6 @@ local DEFAULTS = {
     rotation = "clockwise", -- landscape direction
     poll_interval = 5, -- seconds
     frontlight = 2, -- intensity while open; restored on close
-    update_url = "", -- LAN zip URL override; empty = GitHub releases
 }
 
 --------------------------------------------------------------------------
@@ -112,13 +113,17 @@ local function draw_text(bb, text, x, y, size, bold, color)
 end
 
 local function draw_centered_fit(bb, text, cx, cy, max_w, size, bold,
-        color)
+        color, max_h)
     while size > 8 do
         local face = Font:getFace(bold and "tfont" or "cfont", size)
         local w = TextWidget:new{
             text = text, face = face, fgcolor = color }
         local dimen = w:getSize()
-        if dimen.w <= max_w then
+        -- Fit height as well as width: seasonal-grid buttons are
+        -- short, and width-only fitting clipped glyphs on device
+        -- (v0.3.1 screenshots).
+        if dimen.w <= max_w
+            and (not max_h or dimen.h <= max_h) then
             w:paintTo(bb, math.floor(cx - dimen.w / 2),
                 math.floor(cy - dimen.h / 2))
             if w.free then w:free() end
@@ -1067,11 +1072,6 @@ function Frame:_buttons()
         add("update", "アップデート確認（v" .. VERSION .. "）",
             margin + col_w + gap, y, col_w, row_h)
         y = y + row_h + gap
-        add("update_url", "更新URL: "
-            .. (self.settings:get("update_url") ~= ""
-                and self.settings:get("update_url") or "GitHub"),
-            margin, y, content_w, row_h)
-        y = y + row_h + gap
         add("theme", "テーマ: "
             .. (self.settings:get("theme") == "light"
                 and "ライト" or "ダーク"),
@@ -1081,15 +1081,19 @@ function Frame:_buttons()
                 and "反時計回り" or "時計回り"),
             margin + col_w + gap, y, col_w, row_h)
         y = y + row_h + gap
-        -- Diagnostics (moved off the top bar in v0.3.0)
+        -- Current status (v0.3.2): everything that used to be
+        -- diagnostics, under an explicit heading row.
         local host = self:_host()
-        add("diag1", string.format("ホスト: %s  %s  ID: %s",
+        add("status_head", "現在のステータス",
+            margin, y, content_w, row_h, true)
+        y = y + row_h + gap
+        add("status1", string.format("ホスト: %s  %s  ID: %s",
             host and host.name or "未登録",
             self.conn_msg,
             self.remote_id and tostring(self.remote_id) or "--"),
             margin, y, content_w, row_h)
         y = y + row_h + gap
-        add("diag2", string.format(
+        add("status2", string.format(
             "スカイカルチャー: %s  星座表示: %s  isolate: %s",
             self.sky_culture or "不明",
             self.state_source,
@@ -1098,7 +1102,7 @@ function Frame:_buttons()
             margin, y, content_w, row_h)
         if self.sky_missing_suspected then
             y = y + row_h + gap
-            add("diag3", "日本式スカイカルチャーがホストに"
+            add("status3", "日本式スカイカルチャーがホストに"
                 .. "未導入の可能性（ISCのセットアップが必要）",
                 margin, y, content_w, row_h)
         end
@@ -1270,19 +1274,23 @@ function Frame:_buttons()
         y = y + lrow_h + gap
         add("const_none", "星座 全解除", margin, y, left_w,
             lrow_h)
-        -- Right side (v0.3.1): whole-set buttons, then three
-        -- headed groups so constellations, asterisms and stars
-        -- are distinguishable at a glance: heading rows, a
-        -- double border + ＊ mark for asterisms, a ★ mark for
-        -- stars. Selection still shows as inversion.
-        local top_h = math.floor(64 * s)
+        -- Right side: whole-set buttons, then three headed
+        -- groups (constellations / asterisms / stars). The
+        -- groups are separated by placement and headings only;
+        -- marks and double borders were removed in v0.3.2 as
+        -- harder to read. Selection shows as inversion.
+        local top_h = math.floor(52 * s)
         local top_w = math.floor((right_w - gap) / 2)
         add("const_all", "全88", right_x, content_y,
             top_w, top_h)
         add("const_zodiac", "黄道12",
             right_x + top_w + gap, content_y, top_w, top_h)
-        local g2 = math.floor(10 * s)
-        local head_h = math.floor(32 * s)
+        local g2 = math.floor(8 * s)
+        local head_font = math.floor(26 * s)
+        -- Heading row must clear the glyph height with room
+        -- for the rule below: at least 1.4x the font size
+        -- (32*s for a 26*s font overlapped on device, v0.3.1).
+        local head_h = math.floor(head_font * 1.7)
         local const_items, aster_items, star_items = {}, {}, {}
         for i, c in ipairs(season.constellations) do
             const_items[#const_items + 1] = {
@@ -1295,7 +1303,7 @@ function Frame:_buttons()
         for i, ast in ipairs(season.asterisms) do
             aster_items[#aster_items + 1] = {
                 id = "ast_" .. self.tab .. "_" .. i,
-                label = "＊" .. Logic.strip_za(ast.ja),
+                label = Logic.strip_za(ast.ja),
                 active = self.aster_selected[ast.name]
                     or false,
                 kind = "asterism",
@@ -1304,7 +1312,7 @@ function Frame:_buttons()
         for i, star in ipairs(season.stars) do
             star_items[#star_items + 1] = {
                 id = "star_" .. self.tab .. "_" .. i,
-                label = "★" .. star.ja,
+                label = star.ja,
                 active = self.star_selected[star.name]
                     or false,
                 kind = "star",
@@ -1312,9 +1320,9 @@ function Frame:_buttons()
         end
         local groups = {
             { head = "星座", items = const_items, cols = 4 },
-            { head = "＊ アステリズム", items = aster_items,
+            { head = "アステリズム", items = aster_items,
               cols = 4 },
-            { head = "★ 恒星（一等星）", items = star_items,
+            { head = "恒星（一等星）", items = star_items,
               cols = 5 },
         }
         local total_rows = 0
@@ -1333,7 +1341,7 @@ function Frame:_buttons()
         for _, g in ipairs(groups) do
             headings[#headings + 1] = {
                 text = g.head, x = right_x, y = y2,
-                w = right_w, h = head_h,
+                w = right_w, h = head_h, font = head_font,
             }
             y2 = y2 + head_h + g2
             local gh = unit_h * g.rows + g2 * (g.rows - 1)
@@ -1407,6 +1415,7 @@ function Frame:paintTo(bb, x, y)
         local theme = self:_theme()
         local buttons, L = self:_buttons()
         self._buttons_cache = buttons
+        self._headings_cache = L.headings
         bb:paintRect(0, 0, L.w, L.h, theme.bg)
         -- Status bar: one line (v0.3.0). Left: connection
         -- symbol, Stellarium datetime and rate. Right edge:
@@ -1454,9 +1463,12 @@ function Frame:paintTo(bb, x, y)
             math.floor(2 * L.s)), theme.line)
         -- Group headings (seasonal tabs, v0.3.1)
         for _, hd in ipairs(L.headings or {}) do
+            local hd_dimen = measure_text(hd.text, hd.font, true)
             draw_text(bb, hd.text, hd.x,
-                hd.y + math.floor(2 * L.s),
-                math.floor(26 * L.s), true, theme.fg)
+                hd.y + math.max(0,
+                    math.floor((hd.h - hd_dimen.h) / 2)
+                        - math.floor(4 * L.s)),
+                hd.font, true, theme.fg)
             bb:paintRect(hd.x, hd.y + hd.h - math.max(1,
                 math.floor(2 * L.s)), hd.w, math.max(1,
                 math.floor(2 * L.s)), theme.line)
@@ -1469,14 +1481,6 @@ function Frame:paintTo(bb, x, y)
             bb:paintRect(b.x, b.y, b.w, b.h, bg)
             bb:paintBorder(b.x, b.y, b.w, b.h,
                 math.max(2, math.floor(3 * L.s)), theme.fg)
-            if b.kind == "asterism" then
-                -- Double border distinguishes asterisms from
-                -- constellations in both themes.
-                local inset = math.floor(7 * L.s)
-                bb:paintBorder(b.x + inset, b.y + inset,
-                    b.w - inset * 2, b.h - inset * 2,
-                    math.max(1, math.floor(2 * L.s)), fg)
-            end
             if b.kind == "icon" then
                 draw_refresh_icon(bb, b.x + b.w / 2,
                     b.y + b.h / 2, math.floor(26 * L.s), fg,
@@ -1484,7 +1488,8 @@ function Frame:paintTo(bb, x, y)
             else
                 draw_centered_fit(bb, b.label, b.x + b.w / 2,
                     b.y + b.h / 2, b.w - math.floor(20 * L.s),
-                    math.floor(34 * L.s), true, fg)
+                    math.floor(34 * L.s), true, fg,
+                    b.h - math.floor(10 * L.s))
             end
         end
     end)
@@ -1575,14 +1580,13 @@ function Frame:_settings_action(id)
                 end,
             })
         end
-    elseif id == "diag1" or id == "diag2" or id == "diag3" then
-        -- diagnostics display only
+    elseif id == "status_head" or id == "status1"
+        or id == "status2" or id == "status3" then
+        -- status display only
     elseif id == "conn_test" then
         self:_connection_test()
     elseif id == "update" then
         self:_check_update()
-    elseif id == "update_url" then
-        self:_update_url_dialog()
     elseif id == "theme" then
         st:set("theme",
             st:get("theme") == "light" and "dark" or "light")
@@ -1660,28 +1664,6 @@ function Frame:_add_host_ip_dialog(name)
     dialog:onShowKeyboard()
 end
 
-function Frame:_update_url_dialog()
-    local dialog
-    dialog = InputDialog:new{
-        title = "更新URL（zip直リンク、空欄でGitHub）",
-        input = self.settings:get("update_url"),
-        input_hint = "例: http://192.168.0.10:8000/iscremote.koplugin.zip",
-        buttons = { {
-            { text = "キャンセル",
-              callback = function() UIManager:close(dialog) end },
-            { text = "保存",
-              callback = function()
-                  local url = Logic.trim(dialog:getInputText())
-                  UIManager:close(dialog)
-                  self.settings:set("update_url", url)
-                  UIManager:setDirty(self, "full")
-              end },
-        } },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
-end
-
 -- Test both ports and say which one is unreachable.
 function Frame:_connection_test()
     local host = self:_host()
@@ -1715,14 +1697,12 @@ function Frame:_connection_test()
 end
 
 --------------------------------------------------------------------------
--- Self-update. Two sources:
---   * update_url setting (LAN zip link) -- for verification while
---     the repository is private. The version is read from
---     "<update_url>.version" (plain text) when available; the
---     extracted _meta.lua version is always checked before swap.
---   * GitHub releases/latest -- for after the repository is public.
--- The previous version is kept as iscremote.koplugin.bak and a
--- failed update never touches the running copy (astroframe方式).
+-- Self-update from GitHub releases/latest (the LAN update-URL
+-- override used during private verification was removed in
+-- v0.3.2 ahead of publication). The extracted _meta.lua version
+-- is always checked before swap. The previous version is kept
+-- as iscremote.koplugin.bak and a failed update never touches
+-- the running copy (astroframe方式).
 --------------------------------------------------------------------------
 
 function Frame:_check_update()
@@ -1741,36 +1721,6 @@ function Frame:_check_update()
 end
 
 function Frame:_check_update_now()
-    local url = self.settings:get("update_url")
-    if url and url ~= "" then
-        local ver_body = Client.get(url .. ".version", 5)
-        local remote_ver = ver_body
-            and Logic.trim(ver_body):match("[%d%.]+")
-        if remote_ver
-            and Logic.compare_versions(remote_ver, VERSION) < 0 then
-            UIManager:show(InfoMessage:new{
-                text = string.format(
-                    "更新URLの版（v%s）は現在（v%s）より古いため、"
-                        .. "更新しません。",
-                    remote_ver, VERSION),
-            })
-            return
-        end
-        UIManager:show(ConfirmBox:new{
-            text = string.format(
-                "更新URLからダウンロードして更新しますか？\n"
-                    .. "現在 v%s%s\n"
-                    .. "更新後はKOReaderの再起動が必要です。",
-                VERSION,
-                remote_ver and ("、更新先 v" .. remote_ver) or ""),
-            ok_text = "更新する",
-            cancel_text = "やめる",
-            ok_callback = function()
-                self:_apply_update(url, true)
-            end,
-        })
-        return
-    end
     local body, err = Client.get_follow(
         "https://api.github.com/repos/" .. UPDATE_REPO
             .. "/releases/latest")
@@ -1778,7 +1728,7 @@ function Frame:_check_update_now()
         UIManager:show(InfoMessage:new{
             text = "アップデート確認に失敗しました\n"
                 .. tostring(err)
-                .. "\n（リポジトリ公開前は設定の更新URLを使ってください）",
+                .. "\n（ネットワーク接続を確認してください）",
         })
         return
     end
@@ -1804,17 +1754,16 @@ function Frame:_check_update_now()
         ok_text = "更新する",
         cancel_text = "やめる",
         ok_callback = function()
-            self:_apply_update(release.url, false)
+            self:_apply_update(release.url)
         end,
     })
 end
 
-function Frame:_apply_update(url, allow_same_version)
+function Frame:_apply_update(url)
     UIManager:show(InfoMessage:new{
         text = "ダウンロードしています…", timeout = 2 })
     self:_schedule(0.5, function()
-        local ok, err = pcall(self._apply_update_now, self,
-            url, allow_same_version)
+        local ok, err = pcall(self._apply_update_now, self, url)
         if not ok then
             logger.warn("iscremote update failed:", err)
             UIManager:show(InfoMessage:new{
@@ -1826,7 +1775,7 @@ function Frame:_apply_update(url, allow_same_version)
     end)
 end
 
-function Frame:_apply_update_now(url, allow_same_version)
+function Frame:_apply_update_now(url)
     local base = DataStorage:getFullDataDir()
     local zip_path = base .. "/iscremote_update.zip"
     local tmp_dir = base .. "/iscremote_update_tmp"
@@ -1884,7 +1833,7 @@ function Frame:_apply_update_now(url, allow_same_version)
         return
     end
     local cmp = Logic.compare_versions(new_version, VERSION)
-    if cmp < 0 or (cmp == 0 and not allow_same_version) then
+    if cmp <= 0 then
         fail("展開した版が新しくありません（v" .. new_version .. "）")
         return
     end
