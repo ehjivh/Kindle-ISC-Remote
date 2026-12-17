@@ -39,7 +39,7 @@ local Commands = require("iscremote_commands")
 local Client = require("isc_client")
 
 local Screen = Device.screen
-local VERSION = "0.1.1"
+local VERSION = "0.1.2"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 local DEFAULTS = {
@@ -163,6 +163,7 @@ function Frame:init()
     self.timerate = nil
     self.prev_rate = 1
     self.seq = 0
+    self.poll_count = 0
     -- Assumed constellation state; measured values override these
     -- when the getters work. state_measured tracks which items are
     -- currently backed by a real readback.
@@ -197,7 +198,8 @@ end
 function Frame:_theme()
     if self.settings:get("theme") == "light" then
         return { bg = Blitbuffer.COLOR_WHITE,
-            fg = Blitbuffer.COLOR_BLACK, sub = DARK_GRAY,
+            fg = Blitbuffer.COLOR_BLACK,
+            sub = Blitbuffer.COLOR_BLACK,
             line = GRAY, active_bg = Blitbuffer.COLOR_BLACK,
             active_fg = Blitbuffer.COLOR_WHITE }
     end
@@ -387,7 +389,15 @@ function Frame:_refresh_state()
         logger.warn("iscremote refresh failed:", err)
     end
     if not self.closed then
-        UIManager:setDirty(self, "ui")
+        -- Periodic full refresh clears e-ink ghosting from
+        -- partial updates and dialogs (seen on device
+        -- 2026-12-17); every 12th refresh is about a minute.
+        self.poll_count = self.poll_count + 1
+        if self.poll_count % 12 == 0 then
+            UIManager:setDirty(self, "full")
+        else
+            UIManager:setDirty(self, "ui")
+        end
     end
 end
 
@@ -768,10 +778,15 @@ function Frame:onTap(ges)
                 self:_action(b.id)
             end
             if self.pressed == b.id and b.id ~= "close" then
-                -- Non-sending actions clear the inversion at once;
-                -- sending ones clear it after the request.
-                local sending = not (b.id == "settings"
-                    or b.id == "back" or b.id == "refresh")
+                -- Settings actions and non-sending actions clear
+                -- the inversion at once; only main-page sending
+                -- actions keep it until the request finishes.
+                -- Keeping it on the settings page left the button
+                -- black under the dialog (seen on device
+                -- 2026-12-17).
+                local sending = self.page ~= "settings"
+                    and not (b.id == "settings"
+                        or b.id == "back" or b.id == "refresh")
                 if not sending then
                     self.pressed = nil
                     UIManager:setDirty(self, "ui")
