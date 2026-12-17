@@ -250,8 +250,16 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
             "font", hd.font, "ratio",
             string.format("%.2f", hd.h / hd.font))
     end
-    assert(seen["refresh"].kind == "icon"
-        and seen["refresh"].w < 200, tab .. " refresh icon")
+    -- v0.3.5: no refresh/close icons on seasonal tabs; the
+    -- content extends into the freed bottom strip instead.
+    assert(not seen["refresh"] and not seen["close"],
+        tab .. " no refresh/close icons")
+    local max_bottom = 0
+    for _, b in ipairs(frame._buttons_cache) do
+        max_bottom = math.max(max_bottom, b.y + b.h)
+    end
+    assert(max_bottom > 1000,
+        tab .. " content uses bottom strip: " .. max_bottom)
     assert(seen["stars_" .. tab .. "_all"], tab .. " stars all")
     -- v0.3.3: one font size per grid group, tiers present
     local group_font = {}
@@ -276,10 +284,7 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
         group_font.grid_const, group_font.grid_aster,
         group_font.grid_star, group_font.large,
         group_font.tab)
-    -- v0.3.4: close is a small icon button at the right edge
-    assert(seen["close"].kind == "close_icon"
-        and seen["close"].w < 200
-        and seen["close"].x > 1200, tab .. " close icon")
+    -- (close icon: general/settings only since v0.3.5)
     -- v0.3.4: heading font equals its grid group font, and
     -- the star heading is plain 恒星
     for _, hd in ipairs(heads) do
@@ -314,6 +319,24 @@ do
     assert(gf.large > gf.grid_general,
         "large tier above grid tier")
 end
+frame.tab = "objects"
+frame:paintTo(bb, 0, 0)
+local oseen = {}
+for _, b in ipairs(frame._buttons_cache) do oseen[b.id] = b end
+assert(not oseen["refresh"] and not oseen["close"],
+    "objects no refresh/close icons")
+-- v0.3.5: top-line vertical centres coincide numerically
+local m = frame._status_metrics
+assert(m, "status metrics exposed")
+for _, k in ipairs({ "left_centre", "clock_centre",
+        "icon_centre", "pct_centre" }) do
+    assert(math.abs(m[k] - m.centre_y) <= 1,
+        k .. " aligned: " .. m[k] .. " vs " .. m.centre_y)
+end
+assert(m.left_y == m.clock_y, "left/clock baseline aligned")
+print("status centres left/clock/icon/pct:",
+    m.left_centre, m.clock_centre, m.icon_centre,
+    m.pct_centre, "centre", m.centre_y)
 frame.tab = "settings"
 frame:paintTo(bb, 0, 0)
 local sseen = {}
@@ -324,8 +347,21 @@ assert(not sseen["sky_culture_jp"],
     "manual sky-culture switch button removed")
 -- v0.3.4: settings left, status panel right
 local sp = frame._status_panel_cache
-assert(sp and sp.x > 800 and #sp.rows >= 7,
+assert(sp and sp.x > 800 and #sp.rows >= 9,
     "settings status panel on right")
+assert(sseen["refresh"].kind == "icon"
+    and sseen["close"].kind == "close_icon",
+    "settings keeps refresh/close icons")
+-- v0.3.5: smaller panel text + IP rows
+assert(sp.row_font < 30 and sp.head_font < 30,
+    "status panel text smaller")
+local rowmap = {}
+for _, row in ipairs(sp.rows) do rowmap[row[1]] = row[2] end
+assert(rowmap["ホストIP"] == "192.168.0.10", "host IP row")
+assert(rowmap["Kindle IP"] ~= nil, "kindle IP row")
+print("panel fonts head/row:", sp.head_font, sp.row_font,
+    "hostIP", rowmap["ホストIP"],
+    "kindleIP", rowmap["Kindle IP"])
 assert(sp.warning, "status panel warning present")
 for _, b in ipairs(frame._buttons_cache) do
     if b.id:sub(1, 4) ~= "tab_" and b.id ~= "refresh"
@@ -335,7 +371,7 @@ for _, b in ipairs(frame._buttons_cache) do
     end
 end
 print("warning:", sp.warning)
-print("status rows:", #sp.rows, sp.rows[4][1], sp.rows[4][2])
+print("status rows:", #sp.rows, sp.rows[6][1], sp.rows[6][2])
 frame.tab = "general"
 
 frame:close()

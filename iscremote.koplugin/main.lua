@@ -42,7 +42,7 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.4"
+local VERSION = "0.3.5"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 -- Type scale (v0.3.3, astroframe-inspired): one nominal size
@@ -59,6 +59,8 @@ local TYPE = {
     grid = 30,
     heading = 30, -- same as grid buttons (v0.3.4)
     setting = 30,
+    panel_head = 26, -- settings status panel (v0.3.5:
+    panel = 24,      -- smaller than setting rows, more rows)
     bottom = 34,
 }
 
@@ -166,6 +168,50 @@ local function battery_info()
     end)
     if not ok or capacity == nil then return nil, false end
     return capacity, charging
+end
+
+local function shell_output(cmd)
+    local ok, out = pcall(function()
+        local pipe = io.popen(cmd .. " 2>/dev/null")
+        if not pipe then return nil end
+        local text = pipe:read("*a")
+        pipe:close()
+        return text
+    end)
+    if not ok or not out then return nil end
+    out = out:gsub("%s+$", "")
+    if out == "" then return nil end
+    return out
+end
+
+-- Kindle's own IPv4 (first non-loopback), astroframe方式.
+-- Cached briefly; nil when it cannot be determined, and the
+-- settings panel then shows 不明 rather than guessing.
+local kindle_ip_cache, kindle_ip_at = nil, 0
+local function kindle_ip()
+    local now = os.time()
+    if now - kindle_ip_at < 10 then return kindle_ip_cache end
+    kindle_ip_at = now
+    kindle_ip_cache = nil
+    local out = shell_output("ip -4 addr show")
+        or shell_output("ifconfig")
+    if out then
+        for addr in out:gmatch("inet%s+addr:(%d+%.%d+%.%d+%.%d+)") do
+            if addr ~= "127.0.0.1" then
+                kindle_ip_cache = addr
+                break
+            end
+        end
+        if not kindle_ip_cache then
+            for addr in out:gmatch("inet%s+(%d+%.%d+%.%d+%.%d+)") do
+                if addr ~= "127.0.0.1" then
+                    kindle_ip_cache = addr
+                    break
+                end
+            end
+        end
+    end
+    return kindle_ip_cache
 end
 
 --------------------------------------------------------------------------
@@ -1052,7 +1098,13 @@ function Frame:_buttons()
             tab_w, tab_h, self.tab == tab.id)
     end
     local content_y = tab_y + tab_h + gap
-    local content_h = h - content_y - bottom_h - margin - gap
+    -- Refresh/close icons live only on the general and
+    -- settings tabs (v0.3.5); seasonal/objects tabs use the
+    -- freed bottom strip for taller buttons instead.
+    local has_bottom = self.tab == "general"
+        or self.tab == "settings"
+    local content_h = h - content_y - margin
+        - (has_bottom and bottom_h + gap or 0)
     local content_w = w - margin * 2
     local function grid(items, cols, y0, area_h, x0, area_w)
         x0 = x0 or margin
@@ -1115,6 +1167,8 @@ function Frame:_buttons()
         local host = self:_host()
         local rows = {
             { "ホスト", host and host.name or "未登録" },
+            { "ホストIP", host and host.host or "未登録" },
+            { "Kindle IP", kindle_ip() or "不明" },
             { "接続", self.conn_msg },
             { "リモートID", self.remote_id
                 and tostring(self.remote_id) or "--" },
@@ -1131,6 +1185,9 @@ function Frame:_buttons()
             divider_x = margin + left_w
                 + math.floor(28 * s),
             rows = rows,
+            head_font = math.floor(TYPE.panel_head * s),
+            row_font = math.floor(TYPE.panel * s),
+            row_h = math.floor(56 * s),
             warning = self.sky_missing_suspected
                 and "日本式スカイカルチャーがホストに"
                     .. "未導入の可能性"
@@ -1433,12 +1490,14 @@ function Frame:_buttons()
             icon_w, bottom_h, false, "icon")
         add("close", "", w - margin - icon_w, by,
             icon_w, bottom_h, false, "close_icon")
-    else
+    elseif self.tab == "settings" then
         add("refresh", "", margin, by, icon_w, bottom_h,
             false, "icon")
         add("close", "", w - margin - icon_w, by,
             icon_w, bottom_h, false, "close_icon")
     end
+    -- Seasonal/objects tabs: no refresh/close icons; the
+    -- content area already extends into the bottom strip.
     local groups = self:_assign_group_fonts(buttons, s)
     -- Heading text is the same size as its group's buttons
     -- (v0.3.4 instruction).
@@ -1585,16 +1644,22 @@ function Frame:paintTo(bb, x, y)
         -- live on the settings tab.
         local capacity, charging = battery_info()
         local font_size = math.floor(TYPE.status * L.s)
-        local line_y = math.floor(18 * L.s)
-        draw_text(bb, string.format("%s  %s  %s",
+        -- One vertical centre for the whole top line (v0.3.5):
+        -- left datetime, Kindle clock, battery icon and the
+        -- smaller percent all share centre_y; the two
+        -- same-size texts also share their baseline (same y).
+        local centre_y = L.status_h / 2
+        local left_text = string.format("%s  %s  %s",
             self.connected and "●" or "○",
             Logic.format_display(self.datetime),
-            Logic.format_rate(self.timerate)),
-            math.floor(28 * L.s), line_y, font_size, true,
-            theme.fg)
+            Logic.format_rate(self.timerate))
+        local left_d = measure_text(left_text, font_size, true)
+        local line_y = math.floor(centre_y - left_d.h / 2)
+        draw_text(bb, left_text, math.floor(28 * L.s), line_y,
+            font_size, true, theme.fg)
         -- Right cluster: Kindle clock (HH:MM, distinct from
         -- the Stellarium datetime on the left), battery icon
-        -- and a smaller percent, vertically aligned (v0.3.4).
+        -- and a smaller percent.
         local clock = os.date("%H:%M")
         local small_font = math.floor((TYPE.status - 6) * L.s)
         local clock_d = measure_text(clock, font_size, true)
@@ -1609,12 +1674,21 @@ function Frame:paintTo(bb, x, y)
             - nub_w - icon_w
         local clock_x = icon_x - math.floor(28 * L.s)
             - clock_d.w
-        draw_text(bb, clock, clock_x, line_y, font_size,
+        local clock_y = math.floor(centre_y - clock_d.h / 2)
+        draw_text(bb, clock, clock_x, clock_y, font_size,
             true, theme.fg)
+        local icon_y = math.floor(centre_y - icon_h / 2)
+        local pct_y = math.floor(centre_y - pct_d.h / 2)
+        -- Exposed for the mock test's numeric alignment check.
+        self._status_metrics = {
+            centre_y = centre_y,
+            left_centre = line_y + left_d.h / 2,
+            clock_centre = clock_y + clock_d.h / 2,
+            icon_centre = icon_y + icon_h / 2,
+            pct_centre = pct_y + pct_d.h / 2,
+            left_y = line_y, clock_y = clock_y,
+        }
         if capacity then
-            -- Battery sits a little lower than before so its
-            -- centre matches the percent text centre.
-            local icon_y = line_y + math.floor(14 * L.s)
             bb:paintBorder(icon_x, icon_y, icon_w, icon_h,
                 math.max(2, math.floor(3 * L.s)), theme.fg)
             bb:paintRect(icon_x + icon_w,
@@ -1627,8 +1701,7 @@ function Frame:paintTo(bb, x, y)
                     icon_y + math.floor(4 * L.s), fill_w,
                     icon_h - math.floor(8 * L.s), theme.fg)
             end
-            draw_text(bb, pct, pct_x,
-                icon_y + math.floor((icon_h - pct_d.h) / 2),
+            draw_text(bb, pct, pct_x, pct_y,
                 small_font, true, theme.fg)
         end
         bb:paintRect(0, L.status_h, L.w, math.max(1,
@@ -1659,9 +1732,9 @@ function Frame:paintTo(bb, x, y)
         if L.status_panel then
             local sp = L.status_panel
             self._status_panel_cache = sp
-            local head_font = math.floor(TYPE.grid * L.s)
-            local row_font = math.floor(TYPE.setting * L.s)
-            local row_h = math.floor(64 * L.s)
+            local head_font = sp.head_font
+            local row_font = sp.row_font
+            local row_h = sp.row_h
             bb:paintRect(sp.divider_x, sp.y,
                 math.max(2, math.floor(2 * L.s)),
                 row_h * (#sp.rows + 1), theme.line)
@@ -1697,7 +1770,7 @@ function Frame:paintTo(bb, x, y)
                 yy = yy + row_h
             end
             if sp.warning then
-                local warn_font = math.floor(24 * L.s)
+                local warn_font = math.floor(20 * L.s)
                 local half = math.ceil(#sp.warning / 2)
                 -- split at a UTF-8 boundary near the middle
                 while half < #sp.warning

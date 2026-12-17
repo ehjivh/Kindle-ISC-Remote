@@ -4,7 +4,7 @@
 
 ISC（Interstellar Console）については公式ページを参照: http://www.obs.jp/isc/index.ja.html
 
-仕様は [SPEC.md](SPEC.md) を参照。現在はv0.3.4（タブ式・日本式既定）である。
+仕様は [SPEC.md](SPEC.md) を参照。現在はv0.3.5（タブ式・日本式既定）である。
 
 ## できること
 
