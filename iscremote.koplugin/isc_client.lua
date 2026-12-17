@@ -163,6 +163,18 @@ function Client.direct(host, port_stel, code)
         { { "code", code } })
 end
 
+-- POST /api/scripts/run for an ISC .ssc on the host
+-- (exec_ssc_on_server form: id=interstellar-console/<file>).
+function Client.run_script(host, port_stel, filename)
+    if type(filename) ~= "string"
+        or not filename:match("^[%w%._%-]+%.ssc$") then
+        return nil, "invalid script name"
+    end
+    return Client.post_form(
+        Client.base(host, port_stel) .. "/api/scripts/run",
+        { { "id", "interstellar-console/" .. filename } })
+end
+
 function Client.state_file(host, port_info, filename)
     return Client.get(
         Client.base(host, port_info) .. "/" .. filename)

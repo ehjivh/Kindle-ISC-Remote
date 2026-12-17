@@ -7,6 +7,7 @@ interpolated into a script.
 --]]--
 
 local Logic = require("iscremote_logic")
+local Data = require("iscremote_data")
 
 local Commands = {}
 
@@ -63,6 +64,208 @@ function Commands.shift_relative(delta_min)
         sign, math.abs(delta_min))
 end
 
+
+--------------------------------------------------------------------------
+-- Display toggles. Code strings are taken from ISC misato-gui.tcl
+-- send_ssc_lines / exec_ssc_on_server call sites (2026-12-17).
+-- Each entry returns a list of steps: {direct = code} or
+-- {run = filename} for POST /api/scripts/run.
+--------------------------------------------------------------------------
+
+local TOGGLES = {
+    atmosphere = function(on)
+        if on then
+            return { { direct =
+                "LandscapeMgr.setFlagFog(false);"
+                .. " LandscapeMgr.setFlagAtmosphere(true);" } }
+        end
+        return { { direct =
+            "LandscapeMgr.setFlagFog(false);"
+            .. " LandscapeMgr.setFlagAtmosphere(false);" } }
+    end,
+    fog = function(on)
+        if on then
+            return { { direct =
+                "LandscapeMgr.setFlagAtmosphere(true);"
+                .. " LandscapeMgr.setFlagFog(true);" } }
+        end
+        return { { direct = "LandscapeMgr.setFlagFog(false);" } }
+    end,
+    landscape = function(on)
+        return { { direct = "LandscapeMgr.setFlagLandscape("
+            .. bool_str(on) .. ");" } }
+    end,
+    cardinal = function(on)
+        -- GUI set_cardinal may use the ruby variant depending on
+        -- a host-side flag the Kindle cannot see; plain variant
+        -- is used here (unverified which the host prefers).
+        return { { run = on and "setCardinal.ssc"
+            or "unsetCardinal.ssc" } }
+    end,
+    star_labels = function(on, amount)
+        amount = tonumber(amount) or 0
+        if not on then amount = 0 end
+        return { { direct = string.format(
+            "StarMgr.setFlagLabels(%s);"
+                .. " StarMgr.setLabelsAmount(%.1f);",
+            bool_str(on and amount > 0), amount) } }
+    end,
+    solar_show = function(on)
+        if on then
+            return { { run = "setSolarSystem.ssc" },
+                { run = "updateLightMoonPollution.ssc" } }
+        end
+        return { { run = "unsetSolarSystem.ssc" },
+            { run = "updateLightMoonPollution.ssc" } }
+    end,
+    solar_labels = function(on, amount)
+        amount = tonumber(amount) or 0
+        if not on then amount = 0 end
+        return { { direct = string.format(
+            "SolarSystem.setFlagLabels(%s);"
+                .. " SolarSystem.setLabelsAmount(%.1f);",
+            bool_str(on and amount > 0), amount) } }
+    end,
+    orbits = function(on)
+        if on then
+            -- GUI SET button (non-25 branch form).
+            return { { direct =
+                "SolarSystem.setOrbitColorStyle('one_color');" },
+                { run = "setPlanetaryOrbits.ssc" } }
+        end
+        return { { direct = "SolarSystem.setFlagOrbits(false);" } }
+    end,
+    grid_az = function(on)
+        return { { direct = "GridLinesMgr.setFlagAzimuthalGrid("
+            .. bool_str(on) .. ");" } }
+    end,
+    grid_ecl = function(on)
+        return { { direct = "GridLinesMgr.setFlagEclipticGrid("
+            .. bool_str(on) .. ");" } }
+    end,
+    grid_eq = function(on)
+        return { { direct = "GridLinesMgr.setFlagEquatorGrid("
+            .. bool_str(on) .. ");" } }
+    end,
+    aster_labels = function(on)
+        return { { direct = "AsterismMgr.setFlagLabels("
+            .. bool_str(on) .. ");" } }
+    end,
+    dso_show = function(on)
+        return { { direct = "NebulaMgr.setFlagHints("
+            .. bool_str(on) .. "); NebulaMgr.setFlagShow("
+            .. bool_str(on) .. ");" } }
+    end,
+}
+
+function Commands.toggle(key, on, amount)
+    local fn = TOGGLES[key]
+    if not fn then return nil end
+    return fn(on and true or false, amount)
+end
+
+function Commands.milkyway(value)
+    value = math.max(0, tonumber(value) or 0)
+    return { { direct = string.format(
+        "MilkyWay.setIntensity(%.1f);", value) } }
+end
+
+function Commands.dso_catalog(n)
+    n = tonumber(n)
+    if n ~= 1 and n ~= 2 and n ~= 4 then return nil end
+    return { { direct = string.format(
+        "NebulaMgr.setCatalogFilters(%d);", n) } }
+end
+
+function Commands.dso_amounts(hints, labels)
+    return { { direct = string.format(
+        "NebulaMgr.setHintsAmount(%.1f);"
+            .. " NebulaMgr.setLabelsAmount(%.1f);",
+        math.max(0, tonumber(hints) or 0),
+        math.max(0, tonumber(labels) or 0)) } }
+end
+
+-- Planet scale steps; 400x is a GUI button, the rest go through
+-- the same send_ssc_of_solpscale numeric path.
+function Commands.planet_scale(value)
+    value = tonumber(value) or 1
+    if value <= 1 then
+        return { { direct =
+            "SolarSystem.setFlagPlanetScale(false);"
+            .. " SolarSystem.setPlanetScale(1.0);" } }
+    end
+    return { { direct = string.format(
+        "SolarSystem.setFlagPlanetScale(true);"
+            .. " SolarSystem.setPlanetScale(%.1f);", value) } }
+end
+
+--------------------------------------------------------------------------
+-- Individual constellations / asterisms.
+--
+-- The Kindle does not know the host Stellarium version, so for
+-- each constellation both the native (学名) and the v25.1+ English
+-- (通称) names are sent as separate direct POSTs; one of them is
+-- expected to be ineffective on any given host (unverified).
+-- Bootes additionally gets the Boötes spelling, as in the GUI.
+--------------------------------------------------------------------------
+
+local function quote_name(name)
+    -- Names come only from iscremote_data; reject anything else.
+    if type(name) ~= "string"
+        or name:match("^[%w%s%-%(%)'\128-\255]+$") == nil then
+        return nil
+    end
+    return name
+end
+
+function Commands.constellation_steps(names, on)
+    local verb = on and "selectConstellation"
+        or "deselectConstellation"
+    local steps = {}
+    for _, native in ipairs(names or {}) do
+        local variants = { native }
+        local english = Data.NATIVE_TO_ENGLISH[native]
+        if english and english ~= native then
+            variants[#variants + 1] = english
+        end
+        if native == "Bootes" then
+            -- Boötes with UTF-8 diaeresis, as built in the GUI.
+            variants[#variants + 1] = "Bo\195\182tes"
+        end
+        for _, name in ipairs(variants) do
+            if quote_name(name) then
+                steps[#steps + 1] = { direct = string.format(
+                    'ConstellationMgr.%s("%s");', verb, name) }
+            end
+        end
+    end
+    return steps
+end
+
+function Commands.asterism_steps(name, on)
+    if not quote_name(name) then return nil end
+    if on then
+        return { { direct =
+            "AsterismMgr.setFlagIsolateAsterismSelected(true);"
+            .. " AsterismMgr.selectAsterism('" .. name .. "');"
+            .. " AsterismMgr.setFlagLines(true);" } }
+    end
+    return { { direct =
+        "AsterismMgr.setFlagIsolateAsterismSelected(true);"
+        .. " AsterismMgr.deselectAsterism('" .. name .. "');" } }
+end
+
+-- Whole-set scripts run on the host (exec_ssc_on_server form).
+function Commands.constellation_all_steps(kind)
+    local file = ({
+        all = "setConstellationAll.ssc",
+        zodiac = "setEclipticConstellationAll.ssc",
+        none = "unsetConstellationAll.ssc",
+    })[kind]
+    if not file then return nil end
+    return { { run = file } }
+end
+
 function Commands.state_filename(remote_id)
     return string.format("_tmp_iscremote_%d.isc.txt",
         math.floor(tonumber(remote_id) or 0))
@@ -90,6 +293,20 @@ function Commands.state_query(remote_id, seq)
             .. "return ConstellationMgr.getFlagLabels();}));",
         "core.output(\"FlagBoundaries,\" + _isc_g(function(){"
             .. "return ConstellationMgr.getFlagBoundaries();}));",
+        "core.output(\"FlagLandscape,\" + _isc_g(function(){"
+            .. "return LandscapeMgr.getFlagLandscape();}));",
+        "core.output(\"MilkyWayIntensity,\" + _isc_g(function(){"
+            .. "return MilkyWay.getIntensity();}));",
+        "core.output(\"StarLabelsAmount,\" + _isc_g(function(){"
+            .. "return StarMgr.getLabelsAmount();}));",
+        "core.output(\"SolarLabelsAmount,\" + _isc_g(function(){"
+            .. "return SolarSystem.getLabelsAmount();}));",
+        "core.output(\"PlanetScale,\" + _isc_g(function(){"
+            .. "return SolarSystem.getPlanetScale();}));",
+        "core.output(\"DsoHintsAmount,\" + _isc_g(function(){"
+            .. "return NebulaMgr.getHintsAmount();}));",
+        "core.output(\"DsoLabelsAmount,\" + _isc_g(function(){"
+            .. "return NebulaMgr.getLabelsAmount();}));",
         "core.output(\"TimeRate,\" + _isc_g(function(){"
             .. "return core.getTimeRate();}));",
         "core.saveOutputAs(\"" .. fname .. "\");",

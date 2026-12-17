@@ -122,16 +122,33 @@ for _, b in ipairs(frame._buttons_cache) do
     assert(b.x >= 0 and b.y >= 0 and b.x + b.w <= 1448
         and b.y + b.h <= 1072, "button in bounds: " .. b.id)
 end
-frame.page = "settings"
+-- Every tab: buttons must fit the landscape screen.
+for _, tab in ipairs({ "general", "spring", "summer", "autumn",
+        "winter", "objects", "settings" }) do
+    frame.tab = tab
+    frame:paintTo(bb, 0, 0)
+    print(tab, "buttons:", #frame._buttons_cache)
+    assert(#frame._buttons_cache > 10, tab .. " has buttons")
+    for _, b in ipairs(frame._buttons_cache) do
+        assert(b.x >= 0 and b.y >= 0 and b.x + b.w <= 1448
+            and b.y + b.h <= 1072,
+            tab .. " button in bounds: " .. b.id)
+        assert(b.w >= 60 and b.h >= 50,
+            tab .. " button big enough: " .. b.id)
+    end
+end
+frame.tab = "general"
+frame.general_page = 2
 frame:paintTo(bb, 0, 0)
-print("settings buttons:", #frame._buttons_cache)
+print("general page2 buttons:", #frame._buttons_cache)
 for _, b in ipairs(frame._buttons_cache) do
     assert(b.x + b.w <= 1448 and b.y + b.h <= 1072,
-        "settings button in bounds: " .. b.id .. " y=" .. b.y)
+        "general2 button in bounds: " .. b.id)
 end
+frame.general_page = 1
 
 -- State file application incl. fallback and stale rejection
-frame.page = "main"
+frame.tab = "general"
 frame.seq = 5
 frame:_apply_state_file(
     "Seq,5\nFlagLines,true\nFlagArt,true\nArtIntensity,0.3\n"

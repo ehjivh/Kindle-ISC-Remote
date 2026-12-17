@@ -6,6 +6,7 @@ package.path = "iscremote.koplugin/?.lua;" .. package.path
 
 local Logic = require("iscremote_logic")
 local Commands = require("iscremote_commands")
+local Data = require("iscremote_data")
 
 local failures = 0
 local function check(name, cond)
@@ -132,6 +133,79 @@ check("state query file",
     q:find("_tmp_iscremote_3.isc.txt", 1, true) ~= nil)
 check("state query guards getters",
     q:find("catch", 1, true) ~= nil)
+
+-- Constellation data (extracted from ISC GUI)
+local native_count = 0
+for _ in pairs(Data.NATIVE_TO_ENGLISH) do
+    native_count = native_count + 1
+end
+eq("native table 88", native_count, 88)
+eq("Leo english", Data.NATIVE_TO_ENGLISH["Leo"], "Lion")
+eq("spring count", #Data.SEASONS.spring.constellations, 13)
+eq("summer count", #Data.SEASONS.summer.constellations, 13)
+eq("autumn count", #Data.SEASONS.autumn.constellations, 13)
+eq("winter count", #Data.SEASONS.winter.constellations, 12)
+eq("spring asterisms", #Data.SEASONS.spring.asterisms, 7)
+eq("winter asterisms", #Data.SEASONS.winter.asterisms, 5)
+for season, data in pairs(Data.SEASONS) do
+    for _, c in ipairs(data.constellations) do
+        check("ja name " .. season .. " " .. c.names[1],
+            type(c.ja) == "string" and #c.ja > 0)
+        for _, n in ipairs(c.names) do
+            check("native known " .. n,
+                Data.NATIVE_TO_ENGLISH[n] ~= nil)
+        end
+    end
+end
+local argo = Data.SEASONS.winter.constellations[12]
+eq("argo ja", argo.ja, "アルゴ船座")
+eq("argo names", #argo.names, 4)
+
+-- Constellation steps: native + english both sent
+local steps = Commands.constellation_steps({ "Leo" }, true)
+eq("leo steps", #steps, 2)
+check("leo native", steps[1].direct:find('"Leo"', 1, true) ~= nil)
+check("leo english", steps[2].direct:find('"Lion"', 1, true) ~= nil)
+local boo = Commands.constellation_steps({ "Bootes" }, false)
+eq("bootes steps", #boo, 2) -- Bootes + Boötes (english == native)
+check("bootes deselect",
+    boo[1].direct:find("deselectConstellation", 1, true) ~= nil)
+local same = Commands.constellation_steps({ "Orion" }, true)
+eq("orion single step", #same, 1)
+local ast = Commands.asterism_steps("Summer Triangle", true)
+check("asterism select",
+    ast[1].direct:find("selectAsterism('Summer Triangle')",
+        1, true) ~= nil)
+eq("asterism rejects injection",
+    Commands.asterism_steps("x');evil();//", true), nil)
+eq("const all file",
+    Commands.constellation_all_steps("all")[1].run,
+    "setConstellationAll.ssc")
+eq("const zodiac file",
+    Commands.constellation_all_steps("zodiac")[1].run,
+    "setEclipticConstellationAll.ssc")
+eq("const none file",
+    Commands.constellation_all_steps("none")[1].run,
+    "unsetConstellationAll.ssc")
+
+-- Toggle / amount commands
+check("atmosphere on", Commands.toggle("atmosphere", true)[1]
+    .direct:find("setFlagAtmosphere%(true%)") ~= nil)
+check("fog on sets atmosphere too",
+    Commands.toggle("fog", true)[1].direct
+        :find("setFlagAtmosphere%(true%)") ~= nil)
+eq("cardinal run file", Commands.toggle("cardinal", true)[1].run,
+    "setCardinal.ssc")
+eq("solar show steps", #Commands.toggle("solar_show", true), 2)
+check("grid az", Commands.toggle("grid_az", false)[1].direct
+    :find("setFlagAzimuthalGrid%(false%)") ~= nil)
+check("milkyway", Commands.milkyway(0.5)[1].direct
+    :find("MilkyWay%.setIntensity%(0%.5%)") ~= nil)
+eq("dso catalog invalid", Commands.dso_catalog(3), nil)
+check("planet scale 400", Commands.planet_scale(400)[1].direct
+    :find("setPlanetScale%(400%.0%)") ~= nil)
+check("state query ext getters",
+    q:find("FlagLandscape", 1, true) ~= nil)
 
 if failures > 0 then
     print(string.format("%d failure(s)", failures))
