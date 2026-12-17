@@ -370,6 +370,16 @@ for _, b in ipairs(frame._buttons_cache) do
             "settings button on left: " .. b.id)
     end
 end
+-- v0.3.6: help button on settings, full-screen help
+assert(sseen["help"], "help button on settings")
+frame.show_help = true
+frame:paintTo(bb, 0, 0)
+local hseen = {}
+for _, b in ipairs(frame._buttons_cache) do hseen[b.id] = b end
+assert(hseen["help_back"], "help back button")
+assert(#frame._buttons_cache == 1, "help is full-screen")
+frame.show_help = false
+frame:paintTo(bb, 0, 0)
 print("warning:", sp.warning)
 print("status rows:", #sp.rows, sp.rows[6][1], sp.rows[6][2])
 frame.tab = "general"

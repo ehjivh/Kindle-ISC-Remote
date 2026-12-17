@@ -42,7 +42,7 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.5"
+local VERSION = "0.3.6"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 -- Type scale (v0.3.3, astroframe-inspired): one nominal size
@@ -143,8 +143,13 @@ local function draw_centered_fit(bb, text, cx, cy, max_w, size, bold,
         -- (v0.3.1 screenshots).
         if dimen.w <= max_w
             and (not max_h or dimen.h <= max_h) then
+            -- TextWidget height includes descender padding, so
+            -- glyphs sit low in the box (seen on device
+            -- 2026-12-17, seasonal grid labels). Shift up by
+            -- ~7% of the text height for optical centring.
+            local lift = math.max(2, math.floor(dimen.h * 0.07))
             w:paintTo(bb, math.floor(cx - dimen.w / 2),
-                math.floor(cy - dimen.h / 2))
+                math.floor(cy - dimen.h / 2) - lift)
             if w.free then w:free() end
             return
         end
@@ -230,6 +235,7 @@ function Frame:init()
         w = Screen:getWidth(), h = Screen:getHeight(),
     }
     self.tab = "general"
+    self.show_help = false
     self.general_page = 1
     self.closed = false
     self.timers = {}
@@ -1088,6 +1094,17 @@ function Frame:_buttons()
             active = active or false, kind = kind,
         }
     end
+    if self.show_help then
+        -- Full-screen help (v0.3.6): painted text plus one
+        -- clear back button at the bottom.
+        local by = h - bottom_h - margin
+        add("help_back", "設定へ戻る", margin, by,
+            w - margin * 2, bottom_h)
+        local groups = self:_assign_group_fonts(buttons, s)
+        return buttons, { w = w, h = h, s = s,
+            status_h = status_h, headings = {},
+            help = true, margin = margin }
+    end
     -- Tab bar under the status bar.
     local tab_y = status_h + gap
     local tab_w = math.floor(
@@ -1132,7 +1149,7 @@ function Frame:_buttons()
         local panel_x = margin + left_w + math.floor(56 * s)
         local panel_w = w - margin - panel_x
         local hosts = self.settings:get("hosts")
-        local nrows = #hosts + 3
+        local nrows = #hosts + 4
         local row_h = math.min(math.floor(92 * s),
             math.floor((content_h - gap * (nrows - 1)) / nrows))
         local y = content_y
@@ -1162,6 +1179,9 @@ function Frame:_buttons()
             .. (self.settings:get("rotation") == "counter"
                 and "反時計回り" or "時計回り"),
             margin + col_w + gap, y, col_w, row_h)
+        y = y + row_h + gap
+        add("help", "ヘルプ（機能の概要）", margin, y,
+            left_w, row_h)
         -- Status panel (painted, not buttons): label/value
         -- rows like astroframe's device information.
         local host = self:_host()
@@ -1522,7 +1542,7 @@ local function button_group(b, tab)
     if b.kind == "icon" or b.kind == "close_icon" then
         return nil, nil
     end
-    if id == "general_page" then
+    if id == "general_page" or id == "help_back" then
         return "bottom", "bottom"
     end
     if tab == "settings" then return "setting", "setting" end
@@ -1706,6 +1726,32 @@ function Frame:paintTo(bb, x, y)
         end
         bb:paintRect(0, L.status_h, L.w, math.max(1,
             math.floor(2 * L.s)), theme.line)
+        if L.help then
+            -- Help overview (v0.3.6), opened from settings.
+            local lines = {
+                { "ヘルプ（機能の概要）", true },
+                { "一般: 星座線・絵・名前、光害、太陽系、時間の操作", false },
+                { "春・夏・秋・冬: 季節別の星座・アステリズム・恒星", false },
+                { "天体: 太陽系の名称・軌道、惑星サイズ、星雲・星団", false },
+                { "設定: ホスト登録、接続テスト、更新、現在のステータス", false },
+                { "前提: ISCが稼働するホストPCと同一LAN内で使う。", false },
+                { "認証はないため、8090/8091をLAN外へ公開しない。", false },
+                { "日本式スカイカルチャーを既定とし、接続時に自動適用する。", false },
+                { "ホストに未導入の場合は設定のステータスに表示される。", false },
+                { "自己アップデートは設定の「アップデート確認」から行う。", false },
+                { "閉じる場合は一般または設定タブの×アイコンを押す。", false },
+            }
+            local hx = math.floor(48 * L.s)
+            local hy = L.status_h + math.floor(36 * L.s)
+            for _, ln in ipairs(lines) do
+                local size = math.floor(
+                    (ln[2] and 36 or 28) * L.s)
+                local d = draw_text(bb, ln[1], hx, hy, size,
+                    ln[2], theme.fg)
+                hy = hy + d.h + math.floor(
+                    (ln[2] and 28 or 18) * L.s)
+            end
+        end
         -- Group headings (seasonal tabs, v0.3.1)
         for _, hd in ipairs(L.headings or {}) do
             local hd_dimen = measure_text(hd.text, hd.font, true)
@@ -1919,6 +1965,12 @@ function Frame:_settings_action(id)
             or Screen.DEVICE_ROTATED_CLOCKWISE)
         self.dimen.w, self.dimen.h =
             Screen:getWidth(), Screen:getHeight()
+        UIManager:setDirty(self, "full")
+    elseif id == "help" then
+        self.show_help = true
+        UIManager:setDirty(self, "full")
+    elseif id == "help_back" then
+        self.show_help = false
         UIManager:setDirty(self, "full")
     elseif id == "back" or id == "close" then
         self:_action(id)
