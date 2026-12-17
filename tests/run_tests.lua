@@ -1,0 +1,140 @@
+-- Host-side unit tests for the pure logic modules.
+-- Run from the repository root:  lua5.1 tests/run_tests.lua
+-- (luajit also works; KOReader itself is not required.)
+
+package.path = "iscremote.koplugin/?.lua;" .. package.path
+
+local Logic = require("logic")
+local Commands = require("commands")
+
+local failures = 0
+local function check(name, cond)
+    if cond then
+        print("ok   " .. name)
+    else
+        failures = failures + 1
+        print("FAIL " .. name)
+    end
+end
+local function eq(name, got, want)
+    check(string.format("%s (got %s, want %s)",
+        name, tostring(got), tostring(want)), got == want)
+end
+
+-- All public functions must exist at load time (astroframe lesson:
+-- a nested definition once broke update check on device).
+for _, fn in ipairs({ "compare_versions", "parse_release",
+    "parse_state_file", "to_bool", "art_level", "parse_iso",
+    "format_iso", "add_minutes", "tonight20", "parse_status",
+    "format_rate", "valid_host" }) do
+    check("Logic." .. fn .. " defined", type(Logic[fn]) == "function")
+end
+for _, fn in ipairs({ "lines", "labels", "boundaries", "art",
+    "timerate", "set_date", "shift_relative", "state_query",
+    "state_filename" }) do
+    check("Commands." .. fn .. " defined",
+        type(Commands[fn]) == "function")
+end
+
+-- Versions
+eq("compare newer", Logic.compare_versions("0.2.0", "0.1.0"), 1)
+eq("compare older", Logic.compare_versions("v0.1.0", "0.2"), -1)
+eq("compare equal", Logic.compare_versions("1.0", "1.0.0"), 0)
+
+-- Release parsing prefers the plugin zip asset
+local rel = Logic.parse_release(
+    '{"tag_name":"v0.2.0","zipball_url":"https://example/zip",'
+    .. '"assets":[{"name":"iscremote.koplugin.zip",'
+    .. '"browser_download_url":"https://example/a.zip"}]}')
+check("parse_release tag", rel and rel.tag == "v0.2.0")
+check("parse_release url", rel and rel.url == "https://example/a.zip")
+eq("parse_release garbage", Logic.parse_release("nope"), nil)
+
+-- State file parsing
+local st = Logic.parse_state_file(
+    "Seq,7\r\nFlagLines,true\nFlagArt,false\n"
+    .. "ArtIntensity,0.300000\nFlagLabels,unknown\n")
+eq("state Seq", st.Seq, "7")
+eq("state FlagLines", Logic.to_bool(st.FlagLines), true)
+eq("state FlagArt", Logic.to_bool(st.FlagArt), false)
+eq("state unknown is nil", Logic.to_bool(st.FlagLabels), nil)
+eq("art_level 0.3", Logic.art_level(st.ArtIntensity), 3)
+eq("art_level 0", Logic.art_level(0), 0)
+eq("art_level near 0.5", Logic.art_level("0.48"), 5)
+eq("art_level garbage", Logic.art_level("unknown"), nil)
+
+-- Date arithmetic
+local t = Logic.parse_iso("2026-12-17T20:04:05")
+eq("parse_iso hour", t.hour, 20)
+eq("format_iso roundtrip", Logic.format_iso(t), "2026-12-17T20:04:05")
+eq("add +60m", Logic.format_iso(Logic.add_minutes(t, 60)),
+    "2026-12-17T21:04:05")
+eq("add across midnight",
+    Logic.format_iso(Logic.add_minutes(
+        Logic.parse_iso("2026-12-31T23:50:00"), 20)),
+    "2027-01-01T00:10:00")
+eq("add negative across year",
+    Logic.format_iso(Logic.add_minutes(
+        Logic.parse_iso("2027-01-01T00:10:00"), -20)),
+    "2026-12-31T23:50:00")
+eq("add leap day",
+    Logic.format_iso(Logic.add_minutes(
+        Logic.parse_iso("2028-02-28T23:00:00"), 120)),
+    "2028-02-29T01:00:00")
+eq("tonight20", Logic.format_iso(Logic.tonight20(t)),
+    "2026-12-17T20:00:00")
+eq("parse_iso garbage", Logic.parse_iso("hello"), nil)
+
+-- Status parsing (defensive; field names unverified, SPEC V-02)
+local s1 = Logic.parse_status(
+    '{"time":{"local":"2026-12-17T20:04:05","timerate":60}}')
+check("status datetime", s1.datetime and s1.datetime.hour == 20)
+eq("status timerate", s1.timerate, 60)
+local s2 = Logic.parse_status('{"time":{"utc":"2026-12-17 11:04:05",'
+    .. '"timeRate":0}}')
+check("status utc fallback", s2.datetime and s2.datetime.hour == 11)
+eq("status timerate 0", s2.timerate, 0)
+local s3 = Logic.parse_status("{}")
+eq("status empty datetime", s3.datetime, nil)
+eq("status empty rate", s3.timerate, nil)
+eq("status nil input", Logic.parse_status(nil).datetime, nil)
+eq("format_rate 60", Logic.format_rate(60), "×60")
+eq("format_rate 0", Logic.format_rate(0), "停止")
+eq("format_rate nil", Logic.format_rate(nil), "--")
+
+-- Host validation
+check("valid ipv4", Logic.valid_host("192.168.0.10"))
+check("valid hostname", Logic.valid_host("misato-pc.local"))
+check("invalid octet", not Logic.valid_host("192.168.0.999"))
+check("invalid slash", not Logic.valid_host("192.168.0.1/admin"))
+check("invalid space", not Logic.valid_host("a b"))
+check("invalid empty", not Logic.valid_host("  "))
+check("invalid credentials", not Logic.valid_host("user@host"))
+
+-- Commands (whitelist shapes)
+eq("cmd lines on", Commands.lines(true),
+    "ConstellationMgr.setFlagLines(true);")
+eq("cmd art off", Commands.art(0),
+    "ConstellationMgr.setFlagArt(false);")
+check("cmd art 3", Commands.art(3):find("setArtIntensity%(0%.3%)")
+    ~= nil)
+check("cmd art clamp", Commands.art(99):find("0%.5") ~= nil)
+eq("cmd timerate", Commands.timerate(60), "core.setTimeRate(60.000);")
+eq("cmd set_date", Commands.set_date("2026-12-17T20:00:00"),
+    'core.setDate("2026-12-17T20:00:00", "local");')
+eq("cmd set_date rejects injection",
+    Commands.set_date('x"); evil();//'), nil)
+eq("state filename", Commands.state_filename(3),
+    "_tmp_iscremote_3.isc.txt")
+local q = Commands.state_query(3, 7)
+check("state query seq", q:find("Seq,7", 1, true) ~= nil)
+check("state query file",
+    q:find("_tmp_iscremote_3.isc.txt", 1, true) ~= nil)
+check("state query guards getters",
+    q:find("catch", 1, true) ~= nil)
+
+if failures > 0 then
+    print(string.format("%d failure(s)", failures))
+    os.exit(1)
+end
+print("all tests passed")

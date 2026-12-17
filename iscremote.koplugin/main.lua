@@ -1,0 +1,1220 @@
+--[[--
+Kindle ISC Remote -- handheld remote for Interstellar Console.
+
+Landscape (D-01), dark by default. Talks to Stellarium Remote
+Control (8090) and the ISC Info Server (8091) on the LAN; no
+authentication (decided 2026-12-17), LAN use only. ISC files and
+settings are never modified (D-02): constellation flag state is
+queried with a direct script that writes a result file which is
+then fetched from 8091.
+
+@module koplugin.ISCRemote
+--]]--
+
+local Blitbuffer = require("ffi/blitbuffer")
+local DataStorage = require("datastorage")
+local Device = require("device")
+local Font = require("ui/font")
+local Geom = require("ui/geometry")
+local ConfirmBox = require("ui/widget/confirmbox")
+local InfoMessage = require("ui/widget/infomessage")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local InputDialog = require("ui/widget/inputdialog")
+local LuaSettings = require("luasettings")
+local PluginShare = require("pluginshare")
+local TextWidget = require("ui/widget/textwidget")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
+local _ = require("gettext")
+
+-- Internal modules must be required while main.lua loads: the plugin
+-- folder is only on package.path during that window.
+local Logic = require("logic")
+local Commands = require("commands")
+local Client = require("isc_client")
+
+local Screen = Device.screen
+local VERSION = "0.1.0"
+local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
+
+local DEFAULTS = {
+    hosts = {}, -- { {name=, host=, port_stel=8090, port_info=8091}, ... }
+    active_host = 1,
+    theme = "dark", -- "dark" or "light"
+    rotation = "clockwise", -- landscape direction
+    poll_interval = 5, -- seconds
+    frontlight = 2, -- intensity while open; restored on close
+    update_url = "", -- LAN zip URL override; empty = GitHub releases
+}
+
+--------------------------------------------------------------------------
+-- Settings
+--------------------------------------------------------------------------
+
+local Settings = {}
+Settings.__index = Settings
+
+function Settings:new()
+    local o = {
+        store = LuaSettings:open(
+            DataStorage:getSettingsDir() .. "/iscremote.lua"),
+        data = {},
+    }
+    setmetatable(o, self)
+    for k, v in pairs(DEFAULTS) do
+        local saved = o.store:readSetting(k)
+        o.data[k] = saved ~= nil and saved or v
+    end
+    if type(o.data.hosts) ~= "table" then o.data.hosts = {} end
+    return o
+end
+
+function Settings:get(key)
+    return self.data[key]
+end
+
+function Settings:set(key, value)
+    self.data[key] = value
+    self.store:saveSetting(key, value)
+    self.store:flush()
+end
+
+function Settings:active()
+    local hosts = self.data.hosts
+    local i = self.data.active_host or 1
+    if hosts[i] then return hosts[i], i end
+    if hosts[1] then return hosts[1], 1 end
+    return nil
+end
+
+--------------------------------------------------------------------------
+-- Drawing helpers (adapted from astroframe)
+--------------------------------------------------------------------------
+
+local GRAY = Blitbuffer.COLOR_GRAY or Blitbuffer.COLOR_DARK_GRAY
+    or Blitbuffer.COLOR_BLACK
+local LIGHT_GRAY = Blitbuffer.COLOR_LIGHT_GRAY or GRAY
+local DARK_GRAY = Blitbuffer.COLOR_DARK_GRAY or GRAY
+
+local function draw_text(bb, text, x, y, size, bold, color)
+    local face = Font:getFace(bold and "tfont" or "cfont", size)
+    local w = TextWidget:new{ text = text, face = face, fgcolor = color }
+    local dimen = w:getSize()
+    w:paintTo(bb, x, y)
+    if w.free then w:free() end
+    return dimen
+end
+
+local function draw_centered_fit(bb, text, cx, cy, max_w, size, bold,
+        color)
+    while size > 8 do
+        local face = Font:getFace(bold and "tfont" or "cfont", size)
+        local w = TextWidget:new{
+            text = text, face = face, fgcolor = color }
+        local dimen = w:getSize()
+        if dimen.w <= max_w then
+            w:paintTo(bb, math.floor(cx - dimen.w / 2),
+                math.floor(cy - dimen.h / 2))
+            if w.free then w:free() end
+            return
+        end
+        if w.free then w:free() end
+        size = math.floor(size * 0.9)
+    end
+end
+
+local function battery_info()
+    local ok, capacity, charging = pcall(function()
+        local powerd = Device:getPowerDevice()
+        return powerd:getCapacity(), powerd:isCharging()
+    end)
+    if not ok or capacity == nil then return nil, false end
+    return capacity, charging
+end
+
+--------------------------------------------------------------------------
+-- Frame
+--------------------------------------------------------------------------
+
+local Frame = InputContainer:extend{
+    name = "iscremote_frame",
+    settings = nil,
+    on_close = nil,
+}
+
+function Frame:init()
+    self.dimen = Geom:new{
+        x = 0, y = 0,
+        w = Screen:getWidth(), h = Screen:getHeight(),
+    }
+    self.page = "main" -- "main" or "settings"
+    self.closed = false
+    self.timers = {}
+    self.pressed = nil
+    self.remote_id = nil
+    self.connected = false
+    self.conn_msg = "未接続"
+    self.datetime = nil -- Stellarium local datetime table
+    self.timerate = nil
+    self.prev_rate = 1
+    self.seq = 0
+    -- Assumed constellation state; measured values override these
+    -- when the getters work. state_measured tracks which items are
+    -- currently backed by a real readback.
+    self.assumed = { lines = false, labels = false,
+        boundaries = false, art = 0 }
+    self.measured = {}
+    self.state_source = "想定"
+
+    self:registerTouchZones({
+        {
+            id = "iscremote_tap",
+            ges = "tap",
+            screen_zone = { ratio_x = 0, ratio_y = 0,
+                ratio_w = 1, ratio_h = 1 },
+            handler = function(ges) return self:onTap(ges) end,
+        },
+    })
+
+    self:_start_keep_awake()
+    self:_dim_frontlight()
+    if not self.settings:active() then
+        self.page = "settings"
+        self.conn_msg = "ホスト未登録"
+    else
+        UIManager:scheduleIn(0.3, function()
+            if not self.closed then self:_connect() end
+        end)
+    end
+    self:_schedule_poll()
+end
+
+function Frame:_theme()
+    if self.settings:get("theme") == "light" then
+        return { bg = Blitbuffer.COLOR_WHITE,
+            fg = Blitbuffer.COLOR_BLACK, sub = DARK_GRAY,
+            line = GRAY, active_bg = Blitbuffer.COLOR_BLACK,
+            active_fg = Blitbuffer.COLOR_WHITE }
+    end
+    return { bg = Blitbuffer.COLOR_BLACK,
+        fg = Blitbuffer.COLOR_WHITE, sub = LIGHT_GRAY,
+        line = DARK_GRAY, active_bg = Blitbuffer.COLOR_WHITE,
+        active_fg = Blitbuffer.COLOR_BLACK }
+end
+
+--------------------------------------------------------------------------
+-- Keep-awake and frontlight (balanced: restored on close)
+--------------------------------------------------------------------------
+
+function Frame:_start_keep_awake()
+    self._prev_pause_auto_suspend = PluginShare.pause_auto_suspend
+    self._prev_keepalive = PluginShare.keepalive
+    PluginShare.pause_auto_suspend = true
+    PluginShare.keepalive = true
+    if Device:isKindle() then
+        os.execute(
+            "lipc-set-prop com.lab126.powerd preventScreenSaver 1")
+    end
+    self._keep_awake = true
+end
+
+function Frame:_stop_keep_awake()
+    if not self._keep_awake then return end
+    self._keep_awake = false
+    PluginShare.pause_auto_suspend = self._prev_pause_auto_suspend
+    PluginShare.keepalive = self._prev_keepalive
+    if Device:isKindle() then
+        os.execute(
+            "lipc-set-prop com.lab126.powerd preventScreenSaver 0")
+    end
+end
+
+function Frame:_dim_frontlight()
+    local ok, powerd = pcall(function()
+        return Device:getPowerDevice()
+    end)
+    if not ok or not powerd or not powerd.setIntensity then return end
+    local ok2, cur = pcall(function()
+        if powerd.frontlightIntensity then
+            return powerd:frontlightIntensity()
+        end
+        return powerd.fl_intensity
+    end)
+    local target = self.settings:get("frontlight") or 2
+    if ok2 and cur and cur > target then
+        self._saved_intensity = cur
+        pcall(function() powerd:setIntensity(target) end)
+    end
+end
+
+function Frame:_restore_frontlight()
+    if self._saved_intensity == nil then return end
+    local saved = self._saved_intensity
+    self._saved_intensity = nil
+    pcall(function()
+        Device:getPowerDevice():setIntensity(saved)
+    end)
+end
+
+function Frame:_schedule(delay, fn)
+    local task
+    task = function()
+        self.timers[task] = nil
+        if not self.closed then fn() end
+    end
+    self.timers[task] = true
+    UIManager:scheduleIn(delay, task)
+    return task
+end
+
+function Frame:_cancel_timers()
+    for task in pairs(self.timers) do
+        UIManager:unschedule(task)
+    end
+    self.timers = {}
+end
+
+function Frame:_schedule_poll()
+    local interval = self.settings:get("poll_interval") or 5
+    self:_schedule(interval, function()
+        if self.page == "main" and self.settings:active() then
+            self:_refresh_state()
+        end
+        self:_schedule_poll()
+    end)
+end
+
+function Frame:close()
+    if self.closed then return end
+    self.closed = true
+    self:_cancel_timers()
+    self:_restore_frontlight()
+    self:_stop_keep_awake()
+    UIManager:close(self)
+    if self.on_close then self.on_close() end
+end
+
+function Frame:onCloseWidget()
+    self.closed = true
+    self:_cancel_timers()
+    self:_restore_frontlight()
+    self:_stop_keep_awake()
+end
+
+--------------------------------------------------------------------------
+-- Connection and state
+--------------------------------------------------------------------------
+
+function Frame:_host()
+    return self.settings:active()
+end
+
+function Frame:_connect()
+    local host = self:_host()
+    if not host then
+        self.connected = false
+        self.conn_msg = "ホスト未登録"
+        UIManager:setDirty(self, "ui")
+        return
+    end
+    local id, err = Client.new_remote_id(host.host, host.port_info)
+    if id then
+        self.remote_id = id
+        self.connected = true
+        self.conn_msg = "接続中"
+    elseif err == "exceeded" then
+        self.remote_id = nil
+        self.connected = false
+        self.conn_msg = "リモート9台超過"
+    else
+        self.remote_id = nil
+        self.connected = false
+        self.conn_msg = "未接続（8091不通）"
+        logger.warn("iscremote new_remote_id failed:", err)
+    end
+    UIManager:setDirty(self, "ui")
+    if self.connected then
+        self:_refresh_state()
+    end
+end
+
+-- Fetch status (8090) and constellation flags (direct + 8091).
+-- Any failure keeps the previous display values but marks the
+-- connection state honestly; nothing here may raise.
+function Frame:_refresh_state()
+    local host = self:_host()
+    if not host then return end
+    local ok, err = pcall(function()
+        local body = Client.status(host.host, host.port_stel)
+        if body then
+            local st = Logic.parse_status(body)
+            if st.datetime then self.datetime = st.datetime end
+            if st.timerate ~= nil then
+                self.timerate = st.timerate
+                if st.timerate ~= 0 then
+                    self.prev_rate = st.timerate
+                end
+            end
+            if not self.connected and self.remote_id then
+                self.connected = true
+                self.conn_msg = "接続中"
+            end
+        elseif self.connected then
+            self.connected = false
+            self.conn_msg = "未接続（8090不通）"
+        end
+        if self.remote_id then
+            self.seq = self.seq + 1
+            local sent = Client.direct(host.host, host.port_stel,
+                Commands.state_query(self.remote_id, self.seq))
+            if sent then
+                -- Give Stellarium a moment to write the file.
+                local text = Client.state_file(host.host,
+                    host.port_info,
+                    Commands.state_filename(self.remote_id))
+                if text then
+                    self:_apply_state_file(text)
+                end
+            end
+        end
+    end)
+    if not ok then
+        logger.warn("iscremote refresh failed:", err)
+    end
+    if not self.closed then
+        UIManager:setDirty(self, "ui")
+    end
+end
+
+function Frame:_apply_state_file(text)
+    local st = Logic.parse_state_file(text)
+    if tonumber(st.Seq) ~= self.seq then
+        -- Stale file from an earlier query; do not trust it.
+        logger.warn("iscremote state file seq mismatch",
+            st.Seq, self.seq)
+        return
+    end
+    local measured_any = false
+    local function apply(key, field)
+        local v = Logic.to_bool(st[key])
+        if v ~= nil then
+            self.assumed[field] = v
+            self.measured[field] = true
+            measured_any = true
+        else
+            self.measured[field] = false
+        end
+    end
+    apply("FlagLines", "lines")
+    apply("FlagLabels", "labels")
+    apply("FlagBoundaries", "boundaries")
+    local art_on = Logic.to_bool(st.FlagArt)
+    if art_on == false then
+        self.assumed.art = 0
+        self.measured.art = true
+        measured_any = true
+    elseif art_on == true then
+        local level = Logic.art_level(st.ArtIntensity)
+        if level and level > 0 then
+            self.assumed.art = level
+            self.measured.art = true
+            measured_any = true
+        else
+            self.measured.art = false
+        end
+    else
+        self.measured.art = false
+    end
+    local rate = tonumber(st.TimeRate)
+    if rate ~= nil then
+        self.timerate = rate
+        if rate ~= 0 then self.prev_rate = rate end
+    end
+    -- "実測" only when every constellation item was read back.
+    if measured_any and self.measured.lines and self.measured.labels
+        and self.measured.boundaries and self.measured.art then
+        self.state_source = "実測"
+    elseif measured_any then
+        self.state_source = "一部実測"
+    else
+        self.state_source = "想定"
+    end
+end
+
+-- Send one whitelisted command, then re-read the state. The tapped
+-- button is inverted first and the blocking request runs after a
+-- short delay so the inversion actually paints.
+function Frame:_send(code, assumed_update)
+    local host = self:_host()
+    if not host then
+        UIManager:show(InfoMessage:new{
+            text = "ホストが登録されていません。設定から追加してください。",
+        })
+        return
+    end
+    if assumed_update then
+        assumed_update()
+    end
+    UIManager:setDirty(self, "ui")
+    self:_schedule(0.15, function()
+        local body, err = Client.direct(host.host, host.port_stel, code)
+        self.pressed = nil
+        if not body then
+            self.connected = false
+            self.conn_msg = "送信失敗"
+            logger.warn("iscremote direct failed:", err)
+            UIManager:show(InfoMessage:new{
+                text = "送信に失敗しました\n" .. tostring(err),
+                timeout = 3,
+            })
+            UIManager:setDirty(self, "ui")
+            return
+        end
+        self:_schedule(0.3, function() self:_refresh_state() end)
+        UIManager:setDirty(self, "ui")
+    end)
+end
+
+--------------------------------------------------------------------------
+-- Actions
+--------------------------------------------------------------------------
+
+function Frame:_action(id)
+    local a = self.assumed
+    if id == "lines" then
+        local target = not a.lines
+        self:_send(Commands.lines(target),
+            function() a.lines = target end)
+    elseif id == "labels" then
+        local target = not a.labels
+        self:_send(Commands.labels(target),
+            function() a.labels = target end)
+    elseif id == "boundaries" then
+        local target = not a.boundaries
+        self:_send(Commands.boundaries(target),
+            function() a.boundaries = target end)
+    elseif id:sub(1, 4) == "art_" then
+        local level = tonumber(id:sub(5)) or 0
+        self:_send(Commands.art(level),
+            function() a.art = level end)
+    elseif id == "stop_resume" then
+        if self.timerate == 0 then
+            local rate = self.prev_rate ~= 0 and self.prev_rate or 1
+            self:_send(Commands.timerate(rate), function()
+                self.timerate = rate
+            end)
+        else
+            if self.timerate then self.prev_rate = self.timerate end
+            self:_send(Commands.timerate(0), function()
+                self.timerate = 0
+            end)
+        end
+    elseif id:sub(1, 5) == "rate_" then
+        local rate = tonumber(id:sub(6))
+        if rate then
+            self:_send(Commands.timerate(rate), function()
+                self.timerate = rate
+                self.prev_rate = rate
+            end)
+        end
+    elseif id:sub(1, 6) == "shift_" then
+        local delta = tonumber(id:sub(7))
+        if delta then
+            self:_shift(delta)
+        end
+    elseif id == "tonight20" then
+        -- That day's 20:00; the rate is left unchanged (D-05).
+        local base = self.datetime or os.date("*t")
+        local target = Logic.tonight20(base)
+        self:_send(Commands.set_date(Logic.format_iso(target)),
+            function() self.datetime = target end)
+    elseif id == "now" then
+        -- Kindle clock as "now"; the rate is left unchanged (D-05).
+        local target = os.date("*t")
+        self:_send(Commands.set_date(Logic.format_iso(target)),
+            function() self.datetime = target end)
+    elseif id == "refresh" then
+        if not self.remote_id then
+            self:_connect()
+        else
+            self:_refresh_state()
+        end
+    elseif id == "settings" then
+        self.page = "settings"
+        UIManager:setDirty(self, "full")
+    elseif id == "back" then
+        self.page = "main"
+        UIManager:setDirty(self, "full")
+        if not self.remote_id and self:_host() then
+            self:_connect()
+        end
+    elseif id == "close" then
+        self:close()
+    end
+end
+
+function Frame:_shift(delta_min)
+    if self.datetime then
+        -- Primary route: absolute target from the known datetime.
+        local target = Logic.add_minutes(self.datetime, delta_min)
+        self:_send(Commands.set_date(Logic.format_iso(target)),
+            function() self.datetime = target end)
+    else
+        -- Fallback: relative syntax is unverified (SPEC V-06).
+        logger.warn("iscremote shift without known datetime")
+        self:_send(Commands.shift_relative(delta_min))
+    end
+end
+
+--------------------------------------------------------------------------
+-- Layout and painting. Buttons are computed once per paint and the
+-- same list is used for hit testing, so they cannot drift apart.
+--------------------------------------------------------------------------
+
+function Frame:_buttons()
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    local s = math.min(w / 1448, h / 1072)
+    local margin = math.floor(28 * s)
+    local gap = math.floor(16 * s)
+    local status_h = math.floor(150 * s)
+    local bottom_h = math.floor(96 * s)
+    local buttons = {}
+    local function add(id, label, x, y, bw, bh, active)
+        buttons[#buttons + 1] = {
+            id = id, label = label, x = x, y = y, w = bw, h = bh,
+            active = active or false,
+        }
+    end
+    if self.page == "settings" then
+        local y = status_h + gap
+        local row_h = math.floor(92 * s)
+        local hosts = self.settings:get("hosts")
+        local _, active_i = self.settings:active()
+        for i, host in ipairs(hosts) do
+            add("host_" .. i,
+                (i == active_i and "● " or "○ ")
+                    .. host.name .. "  (" .. host.host .. ")",
+                margin, y, w - margin * 2, row_h, i == active_i)
+            y = y + row_h + gap
+        end
+        local col_w = math.floor((w - margin * 2 - gap) / 2)
+        add("host_add", "ホスト追加", margin, y, col_w, row_h)
+        add("host_delete", "選択中ホストを削除",
+            margin + col_w + gap, y, col_w, row_h)
+        y = y + row_h + gap
+        add("conn_test", "接続テスト", margin, y, col_w, row_h)
+        add("update", "アップデート確認（v" .. VERSION .. "）",
+            margin + col_w + gap, y, col_w, row_h)
+        y = y + row_h + gap
+        add("update_url", "更新URL: "
+            .. (self.settings:get("update_url") ~= ""
+                and self.settings:get("update_url") or "GitHub"),
+            margin, y, w - margin * 2, row_h)
+        y = y + row_h + gap
+        add("theme", "テーマ: "
+            .. (self.settings:get("theme") == "light"
+                and "ライト" or "ダーク"),
+            margin, y, col_w, row_h)
+        add("rotation", "横持ちの向き: "
+            .. (self.settings:get("rotation") == "counter"
+                and "反時計回り" or "時計回り"),
+            margin + col_w + gap, y, col_w, row_h)
+        add("back", "戻る", margin, h - bottom_h - margin,
+            math.floor((w - margin * 2 - gap) / 2), bottom_h)
+        add("close", "閉じる",
+            margin + math.floor((w - margin * 2 - gap) / 2) + gap,
+            h - bottom_h - margin,
+            math.floor((w - margin * 2 - gap) / 2), bottom_h)
+        return buttons, { w = w, h = h, s = s, status_h = status_h }
+    end
+
+    local a = self.assumed
+    local content_y = status_h + gap
+    local content_h = h - content_y - bottom_h - margin - gap
+    local left_w = math.floor((w - margin * 2 - gap) * 0.52)
+    local right_x = margin + left_w + gap
+    local right_w = w - margin - right_x
+    local row_h = math.floor((content_h - gap * 3) / 4)
+
+    -- Left column: constellation display
+    local y = content_y
+    add("lines", "星座線  " .. (a.lines and "ON" or "OFF"),
+        margin, y, left_w, row_h, a.lines)
+    y = y + row_h + gap
+    local art_w = math.floor((left_w - gap * 5) / 6)
+    add("art_0", "絵Off", margin, y, art_w, row_h, a.art == 0)
+    for level = 1, 5 do
+        add("art_" .. level, "絵" .. level,
+            margin + (art_w + gap) * level, y, art_w, row_h,
+            a.art == level)
+    end
+    y = y + row_h + gap
+    add("labels", "星座名  " .. (a.labels and "ON" or "OFF"),
+        margin, y, left_w, row_h, a.labels)
+    y = y + row_h + gap
+    add("boundaries", "境界線  " .. (a.boundaries and "ON" or "OFF"),
+        margin, y, left_w, row_h, a.boundaries)
+
+    -- Right column: time
+    y = content_y
+    add("stop_resume",
+        self.timerate == 0 and "再開" or "停止",
+        right_x, y, right_w, row_h, self.timerate == 0)
+    y = y + row_h + gap
+    local rate_w = math.floor((right_w - gap * 3) / 4)
+    for i, rate in ipairs(Logic.RATES) do
+        add("rate_" .. rate, "×" .. rate,
+            right_x + (rate_w + gap) * (i - 1), y, rate_w, row_h,
+            self.timerate == rate)
+    end
+    y = y + row_h + gap
+    local shift_w = math.floor((right_w - gap * 3) / 4)
+    local shifts = {
+        { -60, "−1時間" }, { -10, "−10分" },
+        { 10, "+10分" }, { 60, "+1時間" },
+    }
+    for i, sh in ipairs(shifts) do
+        add("shift_" .. sh[1], sh[2],
+            right_x + (shift_w + gap) * (i - 1), y, shift_w, row_h)
+    end
+    y = y + row_h + gap
+    local half_w = math.floor((right_w - gap) / 2)
+    add("tonight20", "今夜20時", right_x, y, half_w, row_h)
+    add("now", "今へ戻す", right_x + half_w + gap, y, half_w, row_h)
+
+    -- Bottom bar
+    local by = h - bottom_h - margin
+    local bw = math.floor((w - margin * 2 - gap * 2) / 3)
+    add("settings", "設定", margin, by, bw, bottom_h)
+    add("refresh", "状態を再取得", margin + bw + gap, by, bw, bottom_h)
+    add("close", "閉じる", margin + (bw + gap) * 2, by, bw, bottom_h)
+    return buttons, { w = w, h = h, s = s, status_h = status_h }
+end
+
+function Frame:paintTo(bb, x, y)
+    local ok, err = pcall(function()
+        local theme = self:_theme()
+        local buttons, L = self:_buttons()
+        self._buttons_cache = buttons
+        bb:paintRect(0, 0, L.w, L.h, theme.bg)
+        -- Status bar
+        local host = self:_host()
+        local capacity, charging = battery_info()
+        local batt = capacity
+            and string.format("電池 %d%%%s%s", capacity,
+                charging and "（充電中）" or "",
+                capacity < 20 and "  低残量" or "")
+            or ""
+        local line1 = string.format("%s  %s%s  %s",
+            host and host.name or "ホスト未登録",
+            self.conn_msg,
+            self.remote_id and ("  ID:" .. self.remote_id) or "",
+            batt)
+        draw_text(bb, line1, math.floor(28 * L.s),
+            math.floor(18 * L.s), math.floor(30 * L.s), true, theme.fg)
+        local line2 = string.format("%s  %s  星座表示: %s",
+            Logic.format_display(self.datetime),
+            Logic.format_rate(self.timerate),
+            self.state_source)
+        draw_text(bb, line2, math.floor(28 * L.s),
+            math.floor(78 * L.s), math.floor(30 * L.s), false,
+            theme.sub)
+        bb:paintRect(0, L.status_h, L.w, math.max(1,
+            math.floor(2 * L.s)), theme.line)
+        -- Buttons
+        for _, b in ipairs(buttons) do
+            local active = b.active or self.pressed == b.id
+            local bg = active and theme.active_bg or theme.bg
+            local fg = active and theme.active_fg or theme.fg
+            bb:paintRect(b.x, b.y, b.w, b.h, bg)
+            bb:paintBorder(b.x, b.y, b.w, b.h,
+                math.max(2, math.floor(3 * L.s)), theme.fg)
+            draw_centered_fit(bb, b.label, b.x + b.w / 2,
+                b.y + b.h / 2, b.w - math.floor(20 * L.s),
+                math.floor(34 * L.s), true, fg)
+        end
+    end)
+    if not ok then
+        logger.warn("iscremote paint failed:", err)
+    end
+end
+
+function Frame:onTap(ges)
+    local buttons = self._buttons_cache or self:_buttons()
+    local px, py = ges.pos.x, ges.pos.y
+    for _, b in ipairs(buttons) do
+        if px >= b.x and px < b.x + b.w
+            and py >= b.y and py < b.y + b.h then
+            self.pressed = b.id
+            if self.page == "settings" then
+                self:_settings_action(b.id)
+            else
+                self:_action(b.id)
+            end
+            if self.pressed == b.id and b.id ~= "close" then
+                -- Non-sending actions clear the inversion at once;
+                -- sending ones clear it after the request.
+                local sending = not (b.id == "settings"
+                    or b.id == "back" or b.id == "refresh")
+                if not sending then
+                    self.pressed = nil
+                    UIManager:setDirty(self, "ui")
+                end
+            end
+            return true
+        end
+    end
+    return true
+end
+
+--------------------------------------------------------------------------
+-- Settings actions and dialogs
+--------------------------------------------------------------------------
+
+function Frame:_settings_action(id)
+    local st = self.settings
+    if id:sub(1, 5) == "host_" and tonumber(id:sub(6)) then
+        st:set("active_host", tonumber(id:sub(6)))
+        self.remote_id = nil
+        self.connected = false
+        self.conn_msg = "未接続"
+        self:_connect()
+        UIManager:setDirty(self, "full")
+    elseif id == "host_add" then
+        self:_add_host_dialog()
+    elseif id == "host_delete" then
+        local host, i = st:active()
+        if host then
+            UIManager:show(ConfirmBox:new{
+                text = "ホスト「" .. host.name .. "」を削除しますか？",
+                ok_text = "削除する",
+                cancel_text = "やめる",
+                ok_callback = function()
+                    local hosts = st:get("hosts")
+                    table.remove(hosts, i)
+                    st:set("hosts", hosts)
+                    st:set("active_host", 1)
+                    self.remote_id = nil
+                    self.connected = false
+                    self.conn_msg = "未接続"
+                    UIManager:setDirty(self, "full")
+                end,
+            })
+        end
+    elseif id == "conn_test" then
+        self:_connection_test()
+    elseif id == "update" then
+        self:_check_update()
+    elseif id == "update_url" then
+        self:_update_url_dialog()
+    elseif id == "theme" then
+        st:set("theme",
+            st:get("theme") == "light" and "dark" or "light")
+        UIManager:setDirty(self, "full")
+    elseif id == "rotation" then
+        local rot = st:get("rotation") == "counter"
+            and "clockwise" or "counter"
+        st:set("rotation", rot)
+        Screen:setRotationMode(rot == "counter"
+            and Screen.DEVICE_ROTATED_COUNTER_CLOCKWISE
+            or Screen.DEVICE_ROTATED_CLOCKWISE)
+        self.dimen.w, self.dimen.h =
+            Screen:getWidth(), Screen:getHeight()
+        UIManager:setDirty(self, "full")
+    elseif id == "back" or id == "close" then
+        self:_action(id)
+    end
+end
+
+function Frame:_add_host_dialog()
+    local dialog
+    dialog = InputDialog:new{
+        title = "ホスト名",
+        input_hint = "例: みさと天文台",
+        buttons = { {
+            { text = "キャンセル",
+              callback = function() UIManager:close(dialog) end },
+            { text = "次へ",
+              callback = function()
+                  local name = Logic.trim(dialog:getInputText())
+                  UIManager:close(dialog)
+                  if name ~= "" then
+                      self:_add_host_ip_dialog(name)
+                  end
+              end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Frame:_add_host_ip_dialog(name)
+    local dialog
+    dialog = InputDialog:new{
+        title = "ホストのIPアドレス（" .. name .. "）",
+        input_hint = "例: 192.168.0.10",
+        buttons = { {
+            { text = "キャンセル",
+              callback = function() UIManager:close(dialog) end },
+            { text = "追加",
+              callback = function()
+                  local ip = Logic.trim(dialog:getInputText())
+                  UIManager:close(dialog)
+                  if not Logic.valid_host(ip) then
+                      UIManager:show(InfoMessage:new{
+                          text = "IPアドレスの形式が正しくありません: "
+                              .. ip,
+                      })
+                      return
+                  end
+                  local hosts = self.settings:get("hosts")
+                  hosts[#hosts + 1] = {
+                      name = name, host = ip,
+                      port_stel = 8090, port_info = 8091,
+                  }
+                  self.settings:set("hosts", hosts)
+                  self.settings:set("active_host", #hosts)
+                  self.remote_id = nil
+                  self:_connect()
+                  UIManager:setDirty(self, "full")
+              end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Frame:_update_url_dialog()
+    local dialog
+    dialog = InputDialog:new{
+        title = "更新URL（zip直リンク、空欄でGitHub）",
+        input = self.settings:get("update_url"),
+        input_hint = "例: http://192.168.0.10:8000/iscremote.koplugin.zip",
+        buttons = { {
+            { text = "キャンセル",
+              callback = function() UIManager:close(dialog) end },
+            { text = "保存",
+              callback = function()
+                  local url = Logic.trim(dialog:getInputText())
+                  UIManager:close(dialog)
+                  self.settings:set("update_url", url)
+                  UIManager:setDirty(self, "full")
+              end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+-- Test both ports and say which one is unreachable.
+function Frame:_connection_test()
+    local host = self:_host()
+    if not host then
+        UIManager:show(InfoMessage:new{
+            text = "ホストが登録されていません。" })
+        return
+    end
+    UIManager:show(InfoMessage:new{
+        text = "接続テスト中…", timeout = 2 })
+    self:_schedule(0.3, function()
+        local ok_info, err_info =
+            Client.info_test(host.host, host.port_info)
+        local body, err_stel =
+            Client.status(host.host, host.port_stel)
+        local lines = {
+            "ホスト: " .. host.name .. " (" .. host.host .. ")",
+            string.format("8091 Info Server: %s",
+                ok_info and "OK"
+                    or ("不通（" .. tostring(err_info) .. "）")),
+            string.format("8090 Stellarium: %s",
+                body and "OK"
+                    or ("不通（" .. tostring(err_stel) .. "）")),
+        }
+        UIManager:show(InfoMessage:new{
+            text = table.concat(lines, "\n") })
+        if ok_info and not self.remote_id then
+            self:_connect()
+        end
+    end)
+end
+
+--------------------------------------------------------------------------
+-- Self-update. Two sources:
+--   * update_url setting (LAN zip link) -- for verification while
+--     the repository is private. The version is read from
+--     "<update_url>.version" (plain text) when available; the
+--     extracted _meta.lua version is always checked before swap.
+--   * GitHub releases/latest -- for after the repository is public.
+-- The previous version is kept as iscremote.koplugin.bak and a
+-- failed update never touches the running copy (astroframe方式).
+--------------------------------------------------------------------------
+
+function Frame:_check_update()
+    UIManager:show(InfoMessage:new{
+        text = "アップデートを確認しています…", timeout = 2 })
+    self:_schedule(0.5, function()
+        local ok, err = pcall(self._check_update_now, self)
+        if not ok then
+            logger.warn("iscremote update check failed:", err)
+            UIManager:show(InfoMessage:new{
+                text = "アップデート確認に失敗しました\n"
+                    .. tostring(err),
+            })
+        end
+    end)
+end
+
+function Frame:_check_update_now()
+    local url = self.settings:get("update_url")
+    if url and url ~= "" then
+        local ver_body = Client.get(url .. ".version", 5)
+        local remote_ver = ver_body
+            and Logic.trim(ver_body):match("[%d%.]+")
+        if remote_ver
+            and Logic.compare_versions(remote_ver, VERSION) < 0 then
+            UIManager:show(InfoMessage:new{
+                text = string.format(
+                    "更新URLの版（v%s）は現在（v%s）より古いため、"
+                        .. "更新しません。",
+                    remote_ver, VERSION),
+            })
+            return
+        end
+        UIManager:show(ConfirmBox:new{
+            text = string.format(
+                "更新URLからダウンロードして更新しますか？\n"
+                    .. "現在 v%s%s\n"
+                    .. "更新後はKOReaderの再起動が必要です。",
+                VERSION,
+                remote_ver and ("、更新先 v" .. remote_ver) or ""),
+            ok_text = "更新する",
+            cancel_text = "やめる",
+            ok_callback = function()
+                self:_apply_update(url, true)
+            end,
+        })
+        return
+    end
+    local body, err = Client.get_follow(
+        "https://api.github.com/repos/" .. UPDATE_REPO
+            .. "/releases/latest")
+    if not body then
+        UIManager:show(InfoMessage:new{
+            text = "アップデート確認に失敗しました\n"
+                .. tostring(err)
+                .. "\n（リポジトリ公開前は設定の更新URLを使ってください）",
+        })
+        return
+    end
+    local release = Logic.parse_release(body)
+    if not release then
+        UIManager:show(InfoMessage:new{
+            text = "リリース情報を読み取れませんでした" })
+        return
+    end
+    if Logic.compare_versions(release.tag, VERSION) <= 0 then
+        UIManager:show(InfoMessage:new{
+            text = string.format("最新版です（現在 v%s、最新 %s）",
+                VERSION, release.tag),
+        })
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = string.format(
+            "新しいバージョン %s があります（現在 v%s）。\n"
+                .. "ダウンロードして更新しますか？\n"
+                .. "更新後はKOReaderの再起動が必要です。",
+            release.tag, VERSION),
+        ok_text = "更新する",
+        cancel_text = "やめる",
+        ok_callback = function()
+            self:_apply_update(release.url, false)
+        end,
+    })
+end
+
+function Frame:_apply_update(url, allow_same_version)
+    UIManager:show(InfoMessage:new{
+        text = "ダウンロードしています…", timeout = 2 })
+    self:_schedule(0.5, function()
+        local ok, err = pcall(self._apply_update_now, self,
+            url, allow_same_version)
+        if not ok then
+            logger.warn("iscremote update failed:", err)
+            UIManager:show(InfoMessage:new{
+                text = "アップデートに失敗しました\n"
+                    .. tostring(err)
+                    .. "\n現在の版はそのままです。",
+            })
+        end
+    end)
+end
+
+function Frame:_apply_update_now(url, allow_same_version)
+    local base = DataStorage:getFullDataDir()
+    local zip_path = base .. "/iscremote_update.zip"
+    local tmp_dir = base .. "/iscremote_update_tmp"
+    local plugin_dir = base .. "/plugins/iscremote.koplugin"
+    local backup_dir = plugin_dir .. ".bak"
+    local function fail(msg)
+        UIManager:show(InfoMessage:new{
+            text = "アップデートに失敗しました\n" .. msg
+                .. "\n現在の版はそのままです。",
+        })
+    end
+    local body, err = Client.get_follow(url, 60)
+    if not body then
+        fail("ダウンロード失敗: " .. tostring(err))
+        return
+    end
+    local file = io.open(zip_path, "wb")
+    if not file then
+        fail("保存先を開けません")
+        return
+    end
+    file:write(body)
+    file:close()
+    os.execute(string.format(
+        "rm -rf '%s' && mkdir -p '%s' && unzip -o -q '%s' -d '%s'",
+        tmp_dir, tmp_dir, zip_path, tmp_dir))
+    local found
+    local candidates = { tmp_dir .. "/iscremote.koplugin" }
+    local ls = io.popen("ls -1 '" .. tmp_dir .. "' 2>/dev/null")
+    if ls then
+        for name in ls:lines() do
+            candidates[#candidates + 1] =
+                tmp_dir .. "/" .. name .. "/iscremote.koplugin"
+        end
+        ls:close()
+    end
+    for _, cand in ipairs(candidates) do
+        local f = io.open(cand .. "/main.lua", "rb")
+        if f then
+            f:close()
+            found = cand
+            break
+        end
+    end
+    if not found then
+        fail("展開できませんでした（unzip不可の可能性）")
+        return
+    end
+    local meta = io.open(found .. "/_meta.lua", "rb")
+    local meta_text = meta and meta:read("*a") or ""
+    if meta then meta:close() end
+    local new_version = meta_text:match('version%s*=%s*"([^"]+)"')
+    if not new_version then
+        fail("展開した版の版数を読み取れません")
+        return
+    end
+    local cmp = Logic.compare_versions(new_version, VERSION)
+    if cmp < 0 or (cmp == 0 and not allow_same_version) then
+        fail("展開した版が新しくありません（v" .. new_version .. "）")
+        return
+    end
+    os.execute(string.format("rm -rf '%s'", backup_dir))
+    if not os.rename(plugin_dir, backup_dir) then
+        fail("現在のプラグインを退避できません")
+        return
+    end
+    if not os.rename(found, plugin_dir) then
+        os.rename(backup_dir, plugin_dir)
+        fail("新しいプラグインを配置できません")
+        return
+    end
+    os.execute(string.format("rm -rf '%s'", tmp_dir))
+    os.remove(zip_path)
+    UIManager:show(InfoMessage:new{
+        text = string.format(
+            "v%s へ更新しました。\n"
+                .. "KOReaderを再起動すると反映されます。\n"
+                .. "旧版は iscremote.koplugin.bak に残してあります。",
+            new_version),
+    })
+end
+
+--------------------------------------------------------------------------
+-- Plugin
+--------------------------------------------------------------------------
+
+local ISCRemote = WidgetContainer:extend{
+    name = "iscremote",
+    is_doc_only = false,
+}
+
+function ISCRemote:init()
+    self.settings = Settings:new()
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
+    end
+end
+
+function ISCRemote:_landscape_mode()
+    if self.settings:get("rotation") == "counter" then
+        return Screen.DEVICE_ROTATED_COUNTER_CLOCKWISE
+    end
+    return Screen.DEVICE_ROTATED_CLOCKWISE
+end
+
+function ISCRemote:open_frame()
+    if self.frame and not self.frame.closed then
+        return
+    end
+    self._orig_rotation = Screen:getRotationMode()
+    local mode = self:_landscape_mode()
+    if Screen:getRotationMode() ~= mode then
+        Screen:setRotationMode(mode)
+    end
+    local frame = Frame:new{
+        settings = self.settings,
+        on_close = function()
+            if self._orig_rotation ~= nil
+                and Screen:getRotationMode() ~= self._orig_rotation then
+                Screen:setRotationMode(self._orig_rotation)
+            end
+            self._orig_rotation = nil
+            self.frame = nil
+            UIManager:setDirty("all", "full")
+        end,
+    }
+    self.frame = frame
+    UIManager:show(frame, "full")
+end
+
+function ISCRemote:addToMainMenu(menu_items)
+    local settings = self.settings
+    menu_items.iscremote = {
+        text = _("ISCリモコン"),
+        sorting_hint = "more_tools",
+        sub_item_table = {
+            {
+                text = _("開く"),
+                callback = function() self:open_frame() end,
+            },
+            {
+                text_func = function()
+                    local host = settings:active()
+                    return _("ホスト: ")
+                        .. (host and (host.name .. " (" .. host.host
+                            .. ")") or "未登録")
+                end,
+                callback = function() self:open_frame() end,
+            },
+            {
+                text = _("情報"),
+                callback = function()
+                    UIManager:show(InfoMessage:new{
+                        text = "Kindle ISC Remote v" .. VERSION
+                            .. "\nInterstellar Console / Stellarium"
+                            .. " の手元リモコン（LAN内・認証なし）"
+                            .. "\n画面: " .. Screen:getWidth()
+                            .. "x" .. Screen:getHeight(),
+                    })
+                end,
+            },
+        },
+    }
+end
+
+return ISCRemote

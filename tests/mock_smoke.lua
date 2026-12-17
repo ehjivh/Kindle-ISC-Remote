@@ -1,0 +1,160 @@
+-- Mock KOReader environment to load main.lua and exercise Frame.
+package.path = "iscremote.koplugin/?.lua;" .. package.path
+
+local function class()
+    local c = {}
+    c.__index = c
+    function c:extend(t)
+        t = t or {}
+        setmetatable(t, { __index = self })
+        t.__index = t
+        return t
+    end
+    function c:new(t)
+        t = t or {}
+        setmetatable(t, self)
+        if t.init then t:init() end
+        return t
+    end
+    return c
+end
+
+local screen = {
+    DEVICE_ROTATED_CLOCKWISE = 1,
+    DEVICE_ROTATED_COUNTER_CLOCKWISE = 3,
+    _rot = 0,
+}
+function screen:getWidth() return self._rot == 0 and 1072 or 1448 end
+function screen:getHeight() return self._rot == 0 and 1448 or 1072 end
+function screen:getRotationMode() return self._rot end
+function screen:setRotationMode(m) self._rot = m end
+
+local scheduled = {}
+package.preload["ffi/blitbuffer"] = function()
+    return { COLOR_BLACK = 0, COLOR_WHITE = 15, COLOR_GRAY = 8,
+        COLOR_LIGHT_GRAY = 12, COLOR_DARK_GRAY = 5 }
+end
+package.preload["datastorage"] = function()
+    return { getSettingsDir = function() return "/tmp" end,
+        getFullDataDir = function() return "/tmp" end }
+end
+package.preload["device"] = function()
+    return { screen = screen,
+        isKindle = function() return false end,
+        getPowerDevice = function()
+            return { getCapacity = function() return 82 end,
+                isCharging = function() return false end,
+                frontlightIntensity = function() return 10 end,
+                setIntensity = function() end }
+        end }
+end
+package.preload["ui/font"] = function()
+    return { getFace = function() return {} end }
+end
+package.preload["ui/geometry"] = function()
+    return { new = function(_, t) return t end }
+end
+local function widget_stub()
+    local c = class()
+    function c:getSize() return { w = 100, h = 30 } end
+    function c:paintTo() end
+    function c:free() end
+    function c:onShowKeyboard() end
+    function c:getInputText() return "" end
+    return c
+end
+package.preload["ui/widget/confirmbox"] = widget_stub
+package.preload["ui/widget/infomessage"] = widget_stub
+package.preload["ui/widget/inputdialog"] = widget_stub
+package.preload["ui/widget/textwidget"] = widget_stub
+package.preload["ui/widget/container/inputcontainer"] = function()
+    local c = class()
+    function c:registerTouchZones() end
+    return c
+end
+package.preload["ui/widget/container/widgetcontainer"] = function()
+    return class()
+end
+local store_data = {}
+package.preload["luasettings"] = function()
+    return { open = function()
+        return {
+            readSetting = function(_, k) return store_data[k] end,
+            saveSetting = function(_, k, v) store_data[k] = v end,
+            flush = function() end,
+        }
+    end }
+end
+package.preload["pluginshare"] = function() return {} end
+package.preload["ui/uimanager"] = function()
+    return {
+        show = function() end,
+        close = function() end,
+        setDirty = function() end,
+        scheduleIn = function(_, delay, fn)
+            scheduled[#scheduled + 1] = fn
+        end,
+        unschedule = function() end,
+    }
+end
+package.preload["logger"] = function()
+    return { warn = function(...) print("log:", ...) end }
+end
+package.preload["gettext"] = function()
+    return function(s) return s end
+end
+
+local ISCRemote = dofile("iscremote.koplugin/main.lua")
+local plugin = ISCRemote:new{}
+plugin.settings:set("hosts", { { name = "test", host = "192.168.0.10",
+    port_stel = 8090, port_info = 8091 } })
+plugin.settings:set("active_host", 1)
+plugin:open_frame()
+local frame = plugin.frame
+assert(frame, "frame created")
+print("rotation after open:", screen:getRotationMode(),
+    screen:getWidth(), screen:getHeight())
+
+local bb = { paintRect = function() end, paintBorder = function() end }
+frame:paintTo(bb, 0, 0)
+print("main buttons:", #frame._buttons_cache)
+for _, b in ipairs(frame._buttons_cache) do
+    assert(b.x >= 0 and b.y >= 0 and b.x + b.w <= 1448
+        and b.y + b.h <= 1072, "button in bounds: " .. b.id)
+end
+frame.page = "settings"
+frame:paintTo(bb, 0, 0)
+print("settings buttons:", #frame._buttons_cache)
+for _, b in ipairs(frame._buttons_cache) do
+    assert(b.x + b.w <= 1448 and b.y + b.h <= 1072,
+        "settings button in bounds: " .. b.id .. " y=" .. b.y)
+end
+
+-- State file application incl. fallback and stale rejection
+frame.page = "main"
+frame.seq = 5
+frame:_apply_state_file(
+    "Seq,5\nFlagLines,true\nFlagArt,true\nArtIntensity,0.3\n"
+    .. "FlagLabels,unknown\nFlagBoundaries,false\nTimeRate,60\n")
+print("source:", frame.state_source, "lines:", frame.assumed.lines,
+    "art:", frame.assumed.art, "rate:", frame.timerate)
+assert(frame.assumed.lines == true and frame.assumed.art == 3)
+assert(frame.state_source == "一部実測")
+frame:_apply_state_file("Seq,4\nFlagLines,false\n")
+assert(frame.assumed.lines == true, "stale file rejected")
+
+-- Tap on the lines button (network will fail fast to a dead host
+-- only when scheduled callbacks run; we do not run them here).
+frame:paintTo(bb, 0, 0)
+local target
+for _, b in ipairs(frame._buttons_cache) do
+    if b.id == "lines" then target = b end
+end
+frame:onTap({ pos = { x = target.x + 5, y = target.y + 5 } })
+print("after tap assumed lines:", frame.assumed.lines)
+assert(frame.assumed.lines == false)
+
+frame:close()
+print("rotation after close:", screen:getRotationMode())
+assert(screen:getRotationMode() == 0)
+print("mock smoke passed")
