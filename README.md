@@ -4,7 +4,7 @@
 
 ISC（Interstellar Console）については公式ページを参照: http://www.obs.jp/isc/index.ja.html
 
-仕様は [SPEC.md](SPEC.md) を参照。現在はv0.3.2（タブ式・日本式既定）である。
+仕様は [SPEC.md](SPEC.md) を参照。現在はv0.3.3（タブ式・日本式既定）である。
 
 ## できること
 
@@ -72,4 +72,4 @@ SPEC.md           仕様書（決定事項と検証項目を含む）
 
 ## ライセンス
 
-GNU General Public License version 3（GPLv3、[LICENSE](LICENSE)）。Copyright (C) 2026 Misato Observatory。ISC本体と同様のライセンスである。星座絵素材は同梱しないため、ISCの星座絵ライセンスには触れない。
+GNU General Public License version 3（GPLv3、[LICENSE](LICENSE)）。Copyright (C) 2026 Tatsuki Yonezawa。ISC本体と同様のライセンスである。個人プロジェクトであり、著作権は個人名義である。星座絵素材は同梱しないため、ISCの星座絵ライセンスには触れない。

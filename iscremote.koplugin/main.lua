@@ -1,6 +1,6 @@
 --[[--
 Kindle ISC Remote -- handheld remote for Interstellar Console.
-Copyright (C) 2026 Misato Observatory
+Copyright (C) 2026 Tatsuki Yonezawa
 License: GNU General Public License version 3 (see LICENSE).
 
 Landscape (D-01), dark by default. Talks to Stellarium Remote
@@ -42,8 +42,25 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.2"
+local VERSION = "0.3.3"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
+
+-- Type scale (v0.3.3, astroframe-inspired): one nominal size
+-- per tier, used on every screen. Buttons in the same grid
+-- group share one computed size (see _assign_group_fonts), so
+-- labels in a grid no longer vary button by button as they did
+-- when each label was shrunk individually (device screenshots
+-- 2026-12-17). Hierarchy is three steps: large switches, grid
+-- buttons, headings; status/tab/bottom/setting sit alongside.
+local TYPE = {
+    status = 32,
+    tab = 34,
+    large = 36,
+    grid = 30,
+    heading = 22,
+    setting = 30,
+    bottom = 34,
+}
 
 local DEFAULTS = {
     hosts = {}, -- { {name=, host=, port_stel=8090, port_info=8091}, ... }
@@ -1000,8 +1017,8 @@ local TABS = {
 function Frame:_buttons()
     local w, h = Screen:getWidth(), Screen:getHeight()
     local s = math.min(w / 1448, h / 1072)
-    local margin = math.floor(28 * s)
-    local gap = math.floor(16 * s)
+    local margin = math.floor(24 * s)
+    local gap = math.floor(12 * s)
     local status_h = math.floor(94 * s) -- one line; divider
     -- sits below the glyphs (v0.3.1, was overlapping)
     local tab_h = math.floor(84 * s)
@@ -1232,7 +1249,7 @@ function Frame:_buttons()
         -- GUI seasonal frames; right side holds the individual
         -- constellations, asterisms and seasonal stars.
         local season = Data.SEASONS[self.tab]
-        local left_w = math.floor((content_w - gap) * 0.27)
+        local left_w = math.floor((content_w - gap) * 0.25)
         local right_x = margin + left_w + gap
         local right_w = w - margin - right_x
         local lrow_h = math.floor((content_h - gap * 6) / 7)
@@ -1286,7 +1303,7 @@ function Frame:_buttons()
         add("const_zodiac", "黄道12",
             right_x + top_w + gap, content_y, top_w, top_h)
         local g2 = math.floor(8 * s)
-        local head_font = math.floor(26 * s)
+        local head_font = math.floor(TYPE.heading * s)
         -- Heading row must clear the glyph height with room
         -- for the rule below: at least 1.4x the font size
         -- (32*s for a 26*s font overlapped on device, v0.3.1).
@@ -1318,12 +1335,29 @@ function Frame:_buttons()
                 kind = "star",
             }
         end
+        -- Column count per group: fewer, wider buttons when
+        -- a long name (リギル・ケンタウルス等) would drag the
+        -- unified group font down. One extra row costs less
+        -- legibility on a dark control panel than a much
+        -- smaller font. Width estimate: ~10.5px per UTF-8
+        -- byte at an 18pt nominal size.
+        local function group_cols(items, max_cols)
+            local longest = 0
+            for _, it in ipairs(items) do
+                longest = math.max(longest, #it.label)
+            end
+            local need = longest * 10.5 * s + 16 * s
+            local cols = math.floor(
+                (right_w + g2) / (need + g2))
+            return math.max(3, math.min(max_cols, cols))
+        end
         local groups = {
-            { head = "星座", items = const_items, cols = 4 },
+            { head = "星座", items = const_items,
+              cols = group_cols(const_items, 4) },
             { head = "アステリズム", items = aster_items,
-              cols = 4 },
+              cols = group_cols(aster_items, 4) },
             { head = "恒星（一等星）", items = star_items,
-              cols = 5 },
+              cols = group_cols(star_items, 5) },
         }
         local total_rows = 0
         for _, g in ipairs(groups) do
@@ -1383,8 +1417,91 @@ function Frame:_buttons()
         add("close", "閉じる", margin + icon_w + gap, by,
             content_w - icon_w - gap, bottom_h)
     end
+    self:_assign_group_fonts(buttons, s)
     return buttons, { w = w, h = h, s = s,
         status_h = status_h, headings = headings }
+end
+
+-- Classify a button into a type tier + grid group. Buttons in
+-- one group share a single font size: the largest size at or
+-- below the tier base at which every label in the group fits
+-- its button (width and height). This replaces per-button
+-- shrinking, which made neighbouring labels different sizes.
+local function button_group(b, tab)
+    local id = b.id
+    if id:sub(1, 4) == "tab_" then return "tab", "tab" end
+    if b.kind == "icon" then return nil, nil end
+    if id == "close" or id == "general_page" then
+        return "bottom", "bottom"
+    end
+    if tab == "settings" then return "setting", "setting" end
+    if id:match("^const_%a+_%d+$") then
+        return "grid", "grid_const"
+    end
+    if id:match("^ast_%a+_%d+$") then
+        return "grid", "grid_aster"
+    end
+    if id:match("^star_%a+_%d+$") then
+        return "grid", "grid_star"
+    end
+    if id == "const_all" or id == "const_zodiac"
+        or id:match("^art_%d+$") or id:match("^rate_%d+$")
+        or id:match("^shift_") then
+        return "grid", "grid_general"
+    end
+    if id:match("^milky_") or id:match("^pscale_")
+        or id:match("^dso_")
+        or (id:sub(1, 3) == "tg_" and id ~= "tg_solar_show") then
+        return "grid", "grid_page"
+    end
+    return "large", "large"
+end
+
+function Frame:_assign_group_fonts(buttons, s)
+    local groups = {}
+    for _, b in ipairs(buttons) do
+        local tier, group = button_group(b, self.tab)
+        b.tier = tier
+        b.group = group
+        if group then
+            groups[group] = groups[group] or
+                { tier = tier, items = {} }
+            local items = groups[group].items
+            items[#items + 1] = b
+        end
+    end
+    self._group_font_cache = self._group_font_cache or {}
+    local pad_w = math.floor(16 * s)
+    local pad_h = math.floor(8 * s)
+    for name, g in pairs(groups) do
+        -- Cache by the exact labels and box sizes, so repeated
+        -- paints (polling) do not re-measure every label.
+        local sig = { name }
+        for _, b in ipairs(g.items) do
+            sig[#sig + 1] = b.label .. ":" .. b.w .. "x" .. b.h
+        end
+        local key = table.concat(sig, "|")
+        local size = self._group_font_cache[key]
+        if not size then
+            size = math.floor(TYPE[g.tier] * s)
+            local min_size = math.max(12, math.floor(14 * s))
+            while size > min_size do
+                local fits = true
+                for _, b in ipairs(g.items) do
+                    local d = measure_text(b.label, size, true)
+                    if d.w > b.w - pad_w
+                        or d.h > b.h - pad_h then
+                        fits = false
+                        break
+                    end
+                end
+                if fits then break end
+                size = size - 1
+            end
+            self._group_font_cache[key] = size
+        end
+        for _, b in ipairs(g.items) do b.font = size end
+    end
 end
 
 -- Circular-arrow refresh icon, drawn (not a font glyph, so it
@@ -1422,7 +1539,7 @@ function Frame:paintTo(bb, x, y)
         -- battery icon + percent. Host name / ID / diagnostics
         -- live on the settings tab.
         local capacity, charging = battery_info()
-        local font_size = math.floor(32 * L.s)
+        local font_size = math.floor(TYPE.status * L.s)
         local line_y = math.floor(18 * L.s)
         draw_text(bb, string.format("%s  %s  %s",
             self.connected and "●" or "○",
@@ -1464,7 +1581,12 @@ function Frame:paintTo(bb, x, y)
         -- Group headings (seasonal tabs, v0.3.1)
         for _, hd in ipairs(L.headings or {}) do
             local hd_dimen = measure_text(hd.text, hd.font, true)
-            draw_text(bb, hd.text, hd.x,
+            -- Accent bar at the left of the heading, like the
+            -- section titles in astroframe.
+            bb:paintRect(hd.x, hd.y + math.floor(6 * L.s),
+                math.max(3, math.floor(6 * L.s)),
+                hd.h - math.floor(16 * L.s), theme.fg)
+            draw_text(bb, hd.text, hd.x + math.floor(18 * L.s),
                 hd.y + math.max(0,
                     math.floor((hd.h - hd_dimen.h) / 2)
                         - math.floor(4 * L.s)),
@@ -1480,16 +1602,20 @@ function Frame:paintTo(bb, x, y)
             local fg = active and theme.active_fg or theme.fg
             bb:paintRect(b.x, b.y, b.w, b.h, bg)
             bb:paintBorder(b.x, b.y, b.w, b.h,
-                math.max(2, math.floor(3 * L.s)), theme.fg)
+                math.max(2, math.floor(2 * L.s)), theme.fg)
             if b.kind == "icon" then
                 draw_refresh_icon(bb, b.x + b.w / 2,
                     b.y + b.h / 2, math.floor(26 * L.s), fg,
                     L.s)
             else
+                -- b.font is the shared group size computed in
+                -- _buttons; the fit helper only shrinks further
+                -- if the device font measures wider than layout
+                -- time, which should not normally happen.
                 draw_centered_fit(bb, b.label, b.x + b.w / 2,
-                    b.y + b.h / 2, b.w - math.floor(20 * L.s),
-                    math.floor(34 * L.s), true, fg,
-                    b.h - math.floor(10 * L.s))
+                    b.y + b.h / 2, b.w - math.floor(16 * L.s),
+                    b.font or math.floor(TYPE.large * L.s),
+                    true, fg, b.h - math.floor(8 * L.s))
             end
         end
     end)

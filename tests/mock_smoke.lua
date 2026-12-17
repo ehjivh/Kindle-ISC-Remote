@@ -49,14 +49,23 @@ package.preload["device"] = function()
         end }
 end
 package.preload["ui/font"] = function()
-    return { getFace = function() return {} end }
+    return { getFace = function(_, _, size)
+        return { size = size } end }
 end
 package.preload["ui/geometry"] = function()
     return { new = function(_, t) return t end }
 end
 local function widget_stub()
     local c = class()
-    function c:getSize() return { w = 100, h = 30 } end
+    function c:getSize()
+        -- Approximate the device font: nominal points render
+        -- about 1.7x in pixels; full-width glyphs (3 UTF-8
+        -- bytes) are one em wide, ASCII about a third.
+        local size = (self.face and self.face.size) or 20
+        local text = self.text or ""
+        return { w = math.floor(#text * size * 0.57),
+            h = math.floor(size * 1.9) }
+    end
     function c:paintTo() end
     function c:free() end
     function c:onShowKeyboard() end
@@ -209,7 +218,7 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
     assert(seen["lines"] and seen["labels"] and seen["art_0"]
         and seen["art_5"], tab .. " left switches")
     assert(seen["lines"].x < 100, tab .. " lines on left")
-    assert(seen["const_" .. tab .. "_1"].x > 400,
+    assert(seen["const_" .. tab .. "_1"].x > 350,
         tab .. " constellations on right")
     assert(seen["star_" .. tab .. "_1"], tab .. " stars")
     -- v0.3.1: group kinds + markers distinguish the three
@@ -244,6 +253,29 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
     assert(seen["refresh"].kind == "icon"
         and seen["refresh"].w < 200, tab .. " refresh icon")
     assert(seen["stars_" .. tab .. "_all"], tab .. " stars all")
+    -- v0.3.3: one font size per grid group, tiers present
+    local group_font = {}
+    for _, b in ipairs(frame._buttons_cache) do
+        if b.group then
+            assert(b.font and b.font >= 12,
+                tab .. " font assigned: " .. b.id)
+            if group_font[b.group] then
+                assert(group_font[b.group] == b.font,
+                    tab .. " group " .. b.group
+                        .. " font unified")
+            else
+                group_font[b.group] = b.font
+            end
+        end
+    end
+    assert(group_font.grid_const and group_font.grid_aster
+        and group_font.grid_star and group_font.large
+        and group_font.tab and group_font.bottom,
+        tab .. " all groups present")
+    print(tab, "fonts const/aster/star/large/tab/bottom:",
+        group_font.grid_const, group_font.grid_aster,
+        group_font.grid_star, group_font.large,
+        group_font.tab, group_font.bottom)
     print(tab, "seasonal layout ok")
 end
 frame.tab = "general"
@@ -253,6 +285,21 @@ local gseen = {}
 for _, b in ipairs(frame._buttons_cache) do gseen[b.id] = b end
 assert(gseen["light_pollution"] and gseen["tg_solar_show"]
     and gseen["solar_off"], "general light/solar buttons")
+do
+    local gf = {}
+    for _, b in ipairs(frame._buttons_cache) do
+        if b.group then
+            if gf[b.group] then
+                assert(gf[b.group] == b.font,
+                    "general group font unified: " .. b.group)
+            else gf[b.group] = b.font end
+        end
+    end
+    print("general fonts large/grid/bottom/tab:",
+        gf.large, gf.grid_general, gf.bottom, gf.tab)
+    assert(gf.large > gf.grid_general,
+        "large tier above grid tier")
+end
 frame.tab = "settings"
 frame:paintTo(bb, 0, 0)
 local sseen = {}
