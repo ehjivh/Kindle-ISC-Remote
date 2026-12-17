@@ -27,12 +27,15 @@ end
 for _, fn in ipairs({ "compare_versions", "parse_release",
     "parse_state_file", "to_bool", "art_level", "parse_iso",
     "format_iso", "add_minutes", "tonight20", "parse_status",
-    "format_rate", "valid_host" }) do
+    "format_rate", "valid_host", "strip_za", "battery_fill",
+    "parse_star_labels" }) do
     check("Logic." .. fn .. " defined", type(Logic[fn]) == "function")
 end
 for _, fn in ipairs({ "lines", "labels", "boundaries", "art",
     "timerate", "set_date", "shift_relative", "state_query",
-    "state_filename" }) do
+    "state_filename", "set_sky_culture_japanese",
+    "light_pollution_steps", "star_label_steps",
+    "solar_off_steps" }) do
     check("Commands." .. fn .. " defined",
         type(Commands[fn]) == "function")
 end
@@ -206,6 +209,78 @@ check("planet scale 400", Commands.planet_scale(400)[1].direct
     :find("setPlanetScale%(400%.0%)") ~= nil)
 check("state query ext getters",
     q:find("FlagLandscape", 1, true) ~= nil)
+
+-- v0.3.0: strip 座, battery icon, sky culture, star labels
+eq("strip_za leo", Logic.strip_za("しし座"), "しし")
+eq("strip_za argo", Logic.strip_za("アルゴ船座"), "アルゴ船")
+eq("strip_za crux", Logic.strip_za("みなみじゅうじ座"),
+    "みなみじゅうじ")
+eq("strip_za asterism", Logic.strip_za("カシオペヤ座5倍線"),
+    "カシオペヤ5倍線")
+eq("strip_za none", Logic.strip_za("北斗七星"), "北斗七星")
+for season, data in pairs(Data.SEASONS) do
+    for _, c in ipairs(data.constellations) do
+        check("no za " .. season .. " " .. c.ja,
+            Logic.strip_za(c.ja):find("座", 1, true) == nil)
+    end
+    check("stars exist " .. season,
+        type(data.stars) == "table" and #data.stars >= 5)
+end
+eq("spring stars", #Data.SEASONS.spring.stars, 9)
+eq("summer stars", #Data.SEASONS.summer.stars, 6)
+eq("autumn stars", #Data.SEASONS.autumn.stars, 5)
+eq("winter stars", #Data.SEASONS.winter.stars, 11)
+eq("battery full", Logic.battery_fill(100, 56), 56)
+eq("battery half", Logic.battery_fill(50, 56), 28)
+eq("battery empty", Logic.battery_fill(0, 56), 0)
+eq("battery clamp over", Logic.battery_fill(150, 56), 56)
+eq("battery clamp under", Logic.battery_fill(-5, 56), 0)
+eq("battery nil", Logic.battery_fill(nil, 56), 0)
+check("state query sky culture",
+    q:find("SkyCulture", 1, true) ~= nil
+    and q:find("core.getSkyCulture", 1, true) ~= nil)
+check("state query isolate",
+    q:find("getFlagIsolateSelected", 1, true) ~= nil)
+local diag = Logic.parse_state_file(
+    "SkyCulture,japanese_misato-art\n"
+    .. "FlagIsolateSelected,false\n")
+eq("diag sky culture", diag.SkyCulture, "japanese_misato-art")
+eq("diag isolate", Logic.to_bool(diag.FlagIsolateSelected), false)
+eq("cmd sky culture", Commands.set_sky_culture_japanese(),
+    'core.setSkyCulture("japanese_misato-art");')
+eq("light pollution on file",
+    Commands.light_pollution_steps(true)[1].run,
+    "setLightPollution.ssc")
+eq("light pollution on landscape",
+    Commands.light_pollution_steps(true)[2].run,
+    "setLandscape.ssc")
+eq("light pollution off file",
+    Commands.light_pollution_steps(false)[1].run,
+    "unsetLightPollution.ssc")
+local ids = Logic.parse_star_labels(
+    "Vega,10\nVega.ja,11\nVega.ja^,12\nSun,20\nSun.ja,21\n"
+    .. "Bad,evil\nBad Key,30\n")
+eq("star id ja", ids["Vega.ja"], 11)
+eq("star id ruby", ids["Vega.ja^"], 12)
+eq("star id rejects non-numeric", ids["Bad"], nil)
+eq("star id rejects bad key", ids["Bad Key"], nil)
+local vega_on = Commands.star_label_steps(ids, "Vega", true)
+eq("vega on steps", #vega_on, 4) -- hide 3 variants + show ja
+check("vega shows ja",
+    vega_on[4].direct:find("setLabelShow%(11,true%)") ~= nil)
+local vega_off = Commands.star_label_steps(ids, "Vega", false)
+eq("vega off steps", #vega_off, 3)
+eq("star unknown name", #Commands.star_label_steps(ids,
+    "Nope", true), 0)
+eq("star no ids", #Commands.star_label_steps(nil, "Vega",
+    true), 0)
+local sol_off = Commands.solar_off_steps(ids)
+eq("solar off last file", sol_off[#sol_off].run,
+    "setLandscape.ssc")
+eq("solar off script", sol_off[#sol_off - 1].run,
+    "unsetSolarSystemLightPollution.ssc")
+check("solar off hides sun label",
+    sol_off[1].direct:find("setLabelShow%(20,false%)") ~= nil)
 
 if failures > 0 then
     print(string.format("%d failure(s)", failures))

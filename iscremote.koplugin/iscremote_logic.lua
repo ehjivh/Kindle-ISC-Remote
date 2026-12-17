@@ -242,4 +242,40 @@ function Logic.valid_host(s)
         or s:match("^[%w]$") ~= nil
 end
 
+--------------------------------------------------------------------------
+-- Display helpers (v0.3.0)
+--------------------------------------------------------------------------
+
+-- Constellation names are shown without the suffix 座, which is
+-- self-evident on a constellation button (しし座 -> しし).
+-- Asterism names containing 座 (カシオペヤ座5倍線, 乙女座のＬ)
+-- lose it too.
+function Logic.strip_za(name)
+    if type(name) ~= "string" then return name end
+    return (name:gsub("座", ""))
+end
+
+-- Filled width of the battery icon for a capacity percentage.
+function Logic.battery_fill(capacity, inner_w)
+    local cap = tonumber(capacity) or 0
+    cap = math.max(0, math.min(100, cap))
+    return math.floor(inner_w * cap / 100 + 0.5)
+end
+
+-- Parse _tmp_starLabels.isc.txt ("name,id" lines, as read by the
+-- ISC GUI get_data_from_iscserv). Keys include language variants
+-- such as "Vega.ja" and ruby variants "Vega.ja^". Only numeric
+-- ids are kept; anything else is dropped so a malformed file
+-- cannot inject script text.
+function Logic.parse_star_labels(text)
+    local out = {}
+    for k, v in pairs(Logic.parse_state_file(text)) do
+        local id = tonumber(v)
+        if id and k:match("^[%w%.%^%-]+$") then
+            out[k] = math.floor(id)
+        end
+    end
+    return out
+end
+
 return Logic

@@ -206,6 +206,56 @@ Data.SEASONS = {
     },
 }
 
+-- Seasonal star labels, from ISC GUI update_star_labels_by_group
+-- group lists and the per-season buttons; Japanese names from
+-- transl.ja.tcl STAR_*. Order follows the GUI buttons.
+Data.SEASONS.spring.stars = {
+    { ja = "北極星", name = "Polaris" },
+    { ja = "ミザール", name = "Mizar" },
+    { ja = "アークトゥルス", name = "Arcturus" },
+    { ja = "スピカ", name = "Spica" },
+    { ja = "レグルス", name = "Regulus" },
+    { ja = "デネボラ", name = "Denebola" },
+    { ja = "コル・カロリ", name = "CorCaroli" },
+    { ja = "リギル・ケンタウルス", name = "RigilKentaurus" },
+    { ja = "アクルックス", name = "Acrux" },
+}
+Data.SEASONS.summer.stars = {
+    { ja = "北極星", name = "Polaris" },
+    { ja = "アンタレス", name = "Antares" },
+    { ja = "ベガ", name = "Vega" },
+    { ja = "アルタイル", name = "Altair" },
+    { ja = "デネブ", name = "Deneb" },
+    { ja = "アルビレオ", name = "Albireo" },
+}
+Data.SEASONS.autumn.stars = {
+    { ja = "北極星", name = "Polaris" },
+    { ja = "ミラ", name = "Mira" },
+    { ja = "フォーマルハウト", name = "Fomalhaut" },
+    { ja = "デネブ・カイトス", name = "Diphda" },
+    { ja = "アルフェラッツ", name = "Alpheratz" },
+}
+Data.SEASONS.winter.stars = {
+    { ja = "北極星", name = "Polaris" },
+    { ja = "すばる", name = "M45" },
+    { ja = "ベテルギウス", name = "Betelgeuse" },
+    { ja = "リゲル", name = "Rigel" },
+    { ja = "シリウス", name = "Sirius" },
+    { ja = "プロキオン", name = "Procyon" },
+    { ja = "ポルックス", name = "Pollux" },
+    { ja = "カストル", name = "Castor" },
+    { ja = "カペラ", name = "Capella" },
+    { ja = "アルデバラン", name = "Aldebaran" },
+    { ja = "カノープス", name = "Canopus" },
+}
+
+-- Solar-system label names (ISC GUI group_solarsystem), used by
+-- the 太陽系OFF button to hide the labels like unset_solarsystem.
+Data.SOLAR_LABEL_NAMES = {
+    "Sun", "Moon", "Mercury", "Venus", "Earth", "Mars",
+    "Jupiter", "Saturn", "Uranus", "Neptune", "Pluto",
+}
+
 -- Zodiac (ecliptic) constellations, for assumed-state marking
 -- after setEclipticConstellationAll.ssc. The .ssc contents were
 -- not read; this is the standard twelve.

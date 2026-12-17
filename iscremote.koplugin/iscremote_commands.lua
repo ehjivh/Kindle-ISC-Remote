@@ -266,6 +266,78 @@ function Commands.constellation_all_steps(kind)
     return { { run = file } }
 end
 
+--------------------------------------------------------------------------
+-- Sky culture / light pollution / solar-system off / star labels.
+-- Code strings from ISC misato-gui.tcl (2026-12-17).
+--------------------------------------------------------------------------
+
+-- ISC default sky culture. Sent only from the settings-tab
+-- button after confirmation: frequent switching degrades
+-- performance (localInitSettings.ssc warning), so this is never
+-- sent automatically.
+function Commands.set_sky_culture_japanese()
+    return 'core.setSkyCulture("japanese_misato-art");'
+end
+
+-- GUI 光害・太陽系 ON / Off buttons.
+function Commands.light_pollution_steps(on)
+    if on then
+        return { { run = "setLightPollution.ssc" },
+            { run = "setLandscape.ssc" } }
+    end
+    return { { run = "unsetLightPollution.ssc" },
+        { run = "setLandscape.ssc" } }
+end
+
+-- Star label show/hide, following GUI update_star_labels
+-- (Japanese path): first hide every variant of the name, then
+-- show the .ja variant (the ruby .ja^ variant is used by the GUI
+-- only when its host-side ruby flag is on, which the Kindle
+-- cannot see). ids is the parsed _tmp_starLabels.isc.txt map;
+-- without an id for the name, no steps are produced.
+function Commands.star_label_steps(ids, name, on)
+    if type(ids) ~= "table" or not quote_name(name) then
+        return {}
+    end
+    local steps = {}
+    local prefix = name .. "."
+    local keys = {}
+    for k in pairs(ids) do
+        if k == name or k:sub(1, #prefix) == prefix then
+            keys[#keys + 1] = k
+        end
+    end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+        steps[#steps + 1] = { direct = string.format(
+            "LabelMgr.setLabelShow(%d,false);", ids[k]) }
+    end
+    if on then
+        local show = ids[name .. ".ja"] or ids[name]
+        if show then
+            steps[#steps + 1] = { direct = string.format(
+                "LabelMgr.setLabelShow(%d,true);", show) }
+        end
+    end
+    return steps
+end
+
+-- GUI 太陽系OFF button: unset_solarsystem with an argument hides
+-- the solar-system labels and runs
+-- unsetSolarSystemLightPollution.ssc + setLandscape.ssc.
+function Commands.solar_off_steps(ids)
+    local steps = {}
+    for _, name in ipairs(Data.SOLAR_LABEL_NAMES) do
+        for _, step in ipairs(
+                Commands.star_label_steps(ids, name, false)) do
+            steps[#steps + 1] = step
+        end
+    end
+    steps[#steps + 1] = { run = "unsetSolarSystemLightPollution.ssc" }
+    steps[#steps + 1] = { run = "setLandscape.ssc" }
+    return steps
+end
+
 function Commands.state_filename(remote_id)
     return string.format("_tmp_iscremote_%d.isc.txt",
         math.floor(tonumber(remote_id) or 0))
@@ -309,6 +381,11 @@ function Commands.state_query(remote_id, seq)
             .. "return NebulaMgr.getLabelsAmount();}));",
         "core.output(\"TimeRate,\" + _isc_g(function(){"
             .. "return core.getTimeRate();}));",
+        "core.output(\"SkyCulture,\" + _isc_g(function(){"
+            .. "return core.getSkyCulture();}));",
+        "core.output(\"FlagIsolateSelected,\" + _isc_g(function(){"
+            .. "return ConstellationMgr"
+            .. ".getFlagIsolateSelected();}));",
         "core.saveOutputAs(\"" .. fname .. "\");",
     }, "\n")
 end

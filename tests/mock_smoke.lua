@@ -171,6 +171,50 @@ frame:onTap({ pos = { x = target.x + 5, y = target.y + 5 } })
 print("after tap assumed lines:", frame.assumed.lines)
 assert(frame.assumed.lines == false)
 
+-- v0.3.0: diagnostics apply + seasonal layout ids
+frame.seq = 6
+frame:_apply_state_file("Seq,6\nSkyCulture,modern\n"
+    .. "FlagIsolateSelected,true\n")
+assert(frame.sky_culture == "modern")
+assert(frame.isolate_selected == true)
+for _, tab in ipairs({ "spring", "summer", "autumn",
+        "winter" }) do
+    frame.tab = tab
+    frame:paintTo(bb, 0, 0)
+    local seen = {}
+    for _, b in ipairs(frame._buttons_cache) do
+        seen[b.id] = b
+        if b.id:match("^const_%a+_%d+$")
+            or b.id:match("^ast_%a+_%d+$") then
+            assert(not b.label:find("座", 1, true),
+                tab .. " label without za: " .. b.label)
+        end
+    end
+    assert(seen["lines"] and seen["labels"] and seen["art_0"]
+        and seen["art_5"], tab .. " left switches")
+    assert(seen["lines"].x < 100, tab .. " lines on left")
+    assert(seen["const_" .. tab .. "_1"].x > 400,
+        tab .. " constellations on right")
+    assert(seen["star_" .. tab .. "_1"], tab .. " stars")
+    assert(seen["stars_" .. tab .. "_all"], tab .. " stars all")
+    print(tab, "seasonal layout ok")
+end
+frame.tab = "general"
+frame.general_page = 1
+frame:paintTo(bb, 0, 0)
+local gseen = {}
+for _, b in ipairs(frame._buttons_cache) do gseen[b.id] = b end
+assert(gseen["light_pollution"] and gseen["tg_solar_show"]
+    and gseen["solar_off"], "general light/solar buttons")
+frame.tab = "settings"
+frame:paintTo(bb, 0, 0)
+local sseen = {}
+for _, b in ipairs(frame._buttons_cache) do sseen[b.id] = b end
+assert(sseen["diag1"] and sseen["diag2"]
+    and sseen["sky_culture_jp"], "settings diagnostics")
+print("diagnostics:", sseen["diag2"].label)
+frame.tab = "general"
+
 frame:close()
 print("rotation after close:", screen:getRotationMode())
 assert(screen:getRotationMode() == 0)

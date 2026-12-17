@@ -40,7 +40,7 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.2.0"
+local VERSION = "0.3.0"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 local DEFAULTS = {
@@ -129,6 +129,14 @@ local function draw_centered_fit(bb, text, cx, cy, max_w, size, bold,
     end
 end
 
+local function measure_text(text, size, bold)
+    local face = Font:getFace(bold and "tfont" or "cfont", size)
+    local w = TextWidget:new{ text = text, face = face }
+    local dimen = w:getSize()
+    if w.free then w:free() end
+    return dimen
+end
+
 local function battery_info()
     local ok, capacity, charging = pcall(function()
         local powerd = Device:getPowerDevice()
@@ -185,7 +193,16 @@ function Frame:init()
         solar_show = false, solar_labels = false, orbits = false,
         planet_scale = 1, dso_show = false, dso_catalog = 0,
         dso_hints = 0, dso_labels = 0,
+        light_pollution = false,
     }
+    -- Diagnostics shown only on the settings tab (v0.3.0): the
+    -- top bar keeps just datetime, rate and battery.
+    self.sky_culture = nil
+    self.isolate_selected = nil
+    -- Star label ids from 8091 _tmp_starLabels.isc.txt, fetched
+    -- on connect; assumed selection per star name.
+    self.star_label_ids = nil
+    self.star_selected = {}
     -- Assumed individual selection (no readback known).
     self.selected = {} -- native name -> true
     self.aster_selected = {} -- asterism name -> true
@@ -359,8 +376,30 @@ function Frame:_connect()
     end
     UIManager:setDirty(self, "ui")
     if self.connected then
+        self:_fetch_star_labels()
         self:_refresh_state()
     end
+end
+
+-- Star label ids are generated on the host at startup / mode
+-- switch (ISC initialize_star_labels); the Kindle only reads
+-- them, never recreates labels.
+function Frame:_fetch_star_labels()
+    local host = self:_host()
+    if not host then return false end
+    local text = Client.state_file(host.host, host.port_info,
+        "_tmp_starLabels.isc.txt")
+    if not text then
+        logger.warn("iscremote star labels fetch failed")
+        return false
+    end
+    local ids = Logic.parse_star_labels(text)
+    if next(ids) == nil then
+        logger.warn("iscremote star labels empty")
+        return false
+    end
+    self.star_label_ids = ids
+    return true
 end
 
 -- Fetch status (8090) and constellation flags (direct + 8091).
@@ -475,6 +514,12 @@ function Frame:_apply_state_file(text)
     if dh ~= nil then self.ext.dso_hints = dh end
     local dl = tonumber(st.DsoLabelsAmount)
     if dl ~= nil then self.ext.dso_labels = dl end
+    if st.SkyCulture and st.SkyCulture ~= "unknown"
+        and st.SkyCulture ~= "" then
+        self.sky_culture = st.SkyCulture
+    end
+    local iso = Logic.to_bool(st.FlagIsolateSelected)
+    if iso ~= nil then self.isolate_selected = iso end
     local rate = tonumber(st.TimeRate)
     if rate ~= nil then
         self.timerate = rate
@@ -648,6 +693,28 @@ function Frame:_action(id)
     elseif id == "general_page" then
         self.general_page = self.general_page == 1 and 2 or 1
         UIManager:setDirty(self, "full")
+    elseif id == "light_pollution" then
+        local target = not self.ext.light_pollution
+        self:_send_steps(
+            Commands.light_pollution_steps(target), function()
+                self.ext.light_pollution = target
+                self.ext.landscape = true
+            end)
+    elseif id == "solar_off" then
+        self:_send_solar_off()
+    elseif id:match("^star_%a+_%d+$") then
+        local season, idx = id:match("^star_(%a+)_(%d+)$")
+        local star = Data.SEASONS[season]
+            and Data.SEASONS[season].stars[tonumber(idx)]
+        if star then
+            self:_send_star(star.name,
+                not self.star_selected[star.name])
+        end
+    elseif id:match("^stars_%a+_all$") then
+        local season = id:match("^stars_(%a+)_all$")
+        if Data.SEASONS[season] then
+            self:_send_star_group(season)
+        end
     elseif id:sub(1, 3) == "tg_" then
         self:_toggle_action(id:sub(4))
     elseif id == "milky_up" or id == "milky_down"
@@ -774,6 +841,69 @@ function Frame:_toggle_action(key)
         end)
 end
 
+-- Star labels need the host label ids; fetch lazily if the
+-- connect-time fetch missed, and say so honestly if unavailable.
+function Frame:_send_star(name, target)
+    if not self.star_label_ids then self:_fetch_star_labels() end
+    local steps = Commands.star_label_steps(
+        self.star_label_ids, name, target)
+    if #steps == 0 then
+        self.pressed = nil
+        UIManager:show(InfoMessage:new{
+            text = "星ラベルIDを取得できませんでした。\n"
+                .. "ホスト側でISCが起動しているか確認してください。",
+            timeout = 3,
+        })
+        UIManager:setDirty(self, "ui")
+        return
+    end
+    self:_send_steps(steps, function()
+        self.star_selected[name] = target or nil
+    end)
+end
+
+function Frame:_send_star_group(season)
+    local stars = Data.SEASONS[season].stars
+    local all_on = true
+    for _, star in ipairs(stars) do
+        if not self.star_selected[star.name] then
+            all_on = false
+        end
+    end
+    local target = not all_on
+    if not self.star_label_ids then self:_fetch_star_labels() end
+    local steps = {}
+    for _, star in ipairs(stars) do
+        for _, step in ipairs(Commands.star_label_steps(
+                self.star_label_ids, star.name, target)) do
+            steps[#steps + 1] = step
+        end
+    end
+    if #steps == 0 then
+        self.pressed = nil
+        UIManager:show(InfoMessage:new{
+            text = "星ラベルIDを取得できませんでした。",
+            timeout = 3,
+        })
+        UIManager:setDirty(self, "ui")
+        return
+    end
+    self:_send_steps(steps, function()
+        for _, star in ipairs(stars) do
+            self.star_selected[star.name] = target or nil
+        end
+    end)
+end
+
+function Frame:_send_solar_off()
+    if not self.star_label_ids then self:_fetch_star_labels() end
+    self:_send_steps(
+        Commands.solar_off_steps(self.star_label_ids), function()
+            self.ext.solar_show = false
+            self.ext.landscape = true
+        end)
+end
+
 function Frame:_shift(delta_min)
     if self.datetime then
         -- Primary route: absolute target from the known datetime.
@@ -807,7 +937,7 @@ function Frame:_buttons()
     local s = math.min(w / 1448, h / 1072)
     local margin = math.floor(28 * s)
     local gap = math.floor(16 * s)
-    local status_h = math.floor(150 * s)
+    local status_h = math.floor(76 * s) -- one line (v0.3.0)
     local tab_h = math.floor(84 * s)
     local bottom_h = math.floor(96 * s)
     local buttons = {}
@@ -829,15 +959,17 @@ function Frame:_buttons()
     local content_y = tab_y + tab_h + gap
     local content_h = h - content_y - bottom_h - margin - gap
     local content_w = w - margin * 2
-    local function grid(items, cols, y0, area_h)
+    local function grid(items, cols, y0, area_h, x0, area_w)
+        x0 = x0 or margin
+        area_w = area_w or content_w
         local rows = math.ceil(#items / cols)
-        local bw = math.floor((content_w - gap * (cols - 1)) / cols)
+        local bw = math.floor((area_w - gap * (cols - 1)) / cols)
         local bh = math.floor((area_h - gap * (rows - 1)) / rows)
         for i, it in ipairs(items) do
             local col = (i - 1) % cols
             local row = math.floor((i - 1) / cols)
             add(it.id, it.label,
-                margin + (bw + gap) * col,
+                x0 + (bw + gap) * col,
                 y0 + (bh + gap) * row, bw, bh, it.active)
         end
         return y0 + area_h
@@ -847,8 +979,11 @@ function Frame:_buttons()
 
     if self.tab == "settings" then
         local y = content_y
-        local row_h = math.floor(92 * s)
         local hosts = self.settings:get("hosts")
+        -- hosts + 7 fixed rows must fit the content area
+        local nrows = #hosts + 7
+        local row_h = math.min(math.floor(92 * s),
+            math.floor((content_h - gap * (nrows - 1)) / nrows))
         local _, active_i = self.settings:active()
         for i, host in ipairs(hosts) do
             add("host_" .. i,
@@ -880,11 +1015,33 @@ function Frame:_buttons()
             .. (self.settings:get("rotation") == "counter"
                 and "反時計回り" or "時計回り"),
             margin + col_w + gap, y, col_w, row_h)
+        y = y + row_h + gap
+        -- Diagnostics (moved off the top bar in v0.3.0)
+        local host = self:_host()
+        add("diag1", string.format("ホスト: %s  %s  ID: %s",
+            host and host.name or "未登録",
+            self.conn_msg,
+            self.remote_id and tostring(self.remote_id) or "--"),
+            margin, y, content_w, row_h)
+        y = y + row_h + gap
+        add("diag2", string.format(
+            "スカイカルチャー: %s  星座表示: %s  isolate: %s",
+            self.sky_culture or "不明",
+            self.state_source,
+            self.isolate_selected == nil and "不明"
+                or (self.isolate_selected and "ON" or "OFF")),
+            margin, y, content_w, row_h)
+        y = y + row_h + gap
+        add("sky_culture_jp",
+            "日本式スカイカルチャーへ切替"
+                .. "（japanese_misato-art）",
+            margin, y, content_w, row_h,
+            self.sky_culture == "japanese_misato-art")
     elseif self.tab == "general" and self.general_page == 1 then
         local left_w = math.floor((content_w - gap) * 0.52)
         local right_x = margin + left_w + gap
         local right_w = w - margin - right_x
-        local row_h = math.floor((content_h - gap * 3) / 4)
+        local row_h = math.floor((content_h - gap * 4) / 5)
         local y = content_y
         add("lines", "星座線  " .. (a.lines and "ON" or "OFF"),
             margin, y, left_w, row_h, a.lines)
@@ -900,9 +1057,13 @@ function Frame:_buttons()
         add("labels", "星座名  " .. (a.labels and "ON" or "OFF"),
             margin, y, left_w, row_h, a.labels)
         y = y + row_h + gap
-        add("boundaries",
-            "境界線  " .. (a.boundaries and "ON" or "OFF"),
-            margin, y, left_w, row_h, a.boundaries)
+        add("light_pollution", "光害・太陽系  "
+            .. (e.light_pollution and "ON" or "OFF"),
+            margin, y, left_w, row_h, e.light_pollution)
+        y = y + row_h + gap
+        add("tg_solar_show", "太陽系  "
+            .. (e.solar_show and "ON" or "OFF"),
+            margin, y, left_w, row_h, e.solar_show)
         y = content_y
         add("stop_resume",
             self.timerate == 0 and "再開" or "停止",
@@ -930,6 +1091,12 @@ function Frame:_buttons()
         add("tonight20", "今夜20時", right_x, y, half_w, row_h)
         add("now", "今へ戻す",
             right_x + half_w + gap, y, half_w, row_h)
+        y = y + row_h + gap
+        add("solar_off", "太陽系OFF", right_x, y, half_w, row_h)
+        add("boundaries",
+            "境界線  " .. (a.boundaries and "ON" or "OFF"),
+            right_x + half_w + gap, y, half_w, row_h,
+            a.boundaries)
     elseif self.tab == "general" then
         local function tog(id, label, on)
             return { id = id,
@@ -961,7 +1128,6 @@ function Frame:_buttons()
                 active = on }
         end
         grid({
-            tog("tg_solar_show", "太陽系表示", e.solar_show),
             tog("tg_solar_labels", "太陽系名称",
                 e.solar_labels),
             tog("tg_orbits", "惑星軌道", e.orbits),
@@ -992,39 +1158,99 @@ function Frame:_buttons()
             { id = "dso_labels_up", label = "DSO名称量 ＋" },
         }, 4, content_y, content_h)
     else
-        -- Seasonal constellation tabs.
+        -- Seasonal tabs (v0.3.0): left column holds the
+        -- constellation line/label/art switches like the ISC
+        -- GUI seasonal frames; right side holds the individual
+        -- constellations, asterisms and seasonal stars.
         local season = Data.SEASONS[self.tab]
-        local top_h = math.floor(84 * s)
-        local top_w = math.floor((content_w - gap * 2) / 3)
-        add("const_all", "全88星座", margin, content_y,
+        local left_w = math.floor((content_w - gap) * 0.27)
+        local right_x = margin + left_w + gap
+        local right_w = w - margin - right_x
+        local lrow_h = math.floor((content_h - gap * 6) / 7)
+        local y = content_y
+        add("lines", "星座線  " .. (a.lines and "ON" or "OFF"),
+            margin, y, left_w, lrow_h, a.lines)
+        y = y + lrow_h + gap
+        add("labels", "星座名  " .. (a.labels and "ON" or "OFF"),
+            margin, y, left_w, lrow_h, a.labels)
+        y = y + lrow_h + gap
+        local art_w = math.floor((left_w - gap * 2) / 3)
+        add("art_0", "絵Off", margin, y, art_w, lrow_h,
+            a.art == 0)
+        for level = 1, 2 do
+            add("art_" .. level, "絵" .. level,
+                margin + (art_w + gap) * level, y, art_w,
+                lrow_h, a.art == level)
+        end
+        y = y + lrow_h + gap
+        for level = 3, 5 do
+            add("art_" .. level, "絵" .. level,
+                margin + (art_w + gap) * (level - 3), y, art_w,
+                lrow_h, a.art == level)
+        end
+        y = y + lrow_h + gap
+        add("boundaries",
+            "境界線  " .. (a.boundaries and "ON" or "OFF"),
+            margin, y, left_w, lrow_h, a.boundaries)
+        y = y + lrow_h + gap
+        local stars_all_on = true
+        for _, star in ipairs(season.stars) do
+            if not self.star_selected[star.name] then
+                stars_all_on = false
+            end
+        end
+        add("stars_" .. self.tab .. "_all",
+            "一等星 全" .. (stars_all_on and "OFF" or "ON"),
+            margin, y, left_w, lrow_h, stars_all_on)
+        y = y + lrow_h + gap
+        add("const_none", "星座 全解除", margin, y, left_w,
+            lrow_h)
+        -- Right side: whole-set buttons, constellations, then
+        -- asterisms + stars in one grid.
+        local top_h = math.floor(76 * s)
+        local top_w = math.floor((right_w - gap) / 2)
+        add("const_all", "全88", right_x, content_y,
             top_w, top_h)
-        add("const_zodiac", "黄道12星座",
-            margin + top_w + gap, content_y, top_w, top_h)
-        add("const_none", "全解除",
-            margin + (top_w + gap) * 2, content_y, top_w, top_h)
+        add("const_zodiac", "黄道12",
+            right_x + top_w + gap, content_y, top_w, top_h)
         local rest_y = content_y + top_h + gap
         local rest_h = content_h - top_h - gap
-        local const_h = math.floor(rest_h * 0.68)
-        local items = {}
-        for i, c in ipairs(season.constellations) do
-            items[#items + 1] = {
-                id = "const_" .. self.tab .. "_" .. i,
-                label = c.ja,
-                active = self:_const_selected(c),
-            }
-        end
-        grid(items, 4, rest_y, const_h)
-        local ast_items = {}
+        local const_rows = math.ceil(
+            #season.constellations / 4)
+        local other_items = {}
         for i, ast in ipairs(season.asterisms) do
-            ast_items[#ast_items + 1] = {
+            other_items[#other_items + 1] = {
                 id = "ast_" .. self.tab .. "_" .. i,
-                label = ast.ja,
+                label = Logic.strip_za(ast.ja),
                 active = self.aster_selected[ast.name]
                     or false,
             }
         end
-        grid(ast_items, 4, rest_y + const_h + gap,
-            rest_h - const_h - gap)
+        for i, star in ipairs(season.stars) do
+            other_items[#other_items + 1] = {
+                id = "star_" .. self.tab .. "_" .. i,
+                label = star.ja,
+                active = self.star_selected[star.name]
+                    or false,
+            }
+        end
+        local other_rows = math.ceil(#other_items / 4)
+        local unit_h = math.floor(
+            (rest_h - gap * (const_rows + other_rows - 1))
+                / (const_rows + other_rows))
+        local const_h = unit_h * const_rows
+            + gap * (const_rows - 1)
+        local items = {}
+        for i, c in ipairs(season.constellations) do
+            items[#items + 1] = {
+                id = "const_" .. self.tab .. "_" .. i,
+                label = Logic.strip_za(c.ja),
+                active = self:_const_selected(c),
+            }
+        end
+        grid(items, 4, rest_y, const_h, right_x, right_w)
+        grid(other_items, 4, rest_y + const_h + gap,
+            rest_h - const_h - gap, right_x, right_w)
     end
 
     -- Bottom bar
@@ -1054,28 +1280,45 @@ function Frame:paintTo(bb, x, y)
         local buttons, L = self:_buttons()
         self._buttons_cache = buttons
         bb:paintRect(0, 0, L.w, L.h, theme.bg)
-        -- Status bar
-        local host = self:_host()
+        -- Status bar: one line (v0.3.0). Left: connection
+        -- symbol, Stellarium datetime and rate. Right edge:
+        -- battery icon + percent. Host name / ID / diagnostics
+        -- live on the settings tab.
         local capacity, charging = battery_info()
-        local batt = capacity
-            and string.format("電池 %d%%%s%s", capacity,
-                charging and "（充電中）" or "",
-                capacity < 20 and "  低残量" or "")
-            or ""
-        local line1 = string.format("%s  %s%s  %s",
-            host and host.name or "ホスト未登録",
-            self.conn_msg,
-            self.remote_id and ("  ID:" .. self.remote_id) or "",
-            batt)
-        draw_text(bb, line1, math.floor(28 * L.s),
-            math.floor(18 * L.s), math.floor(30 * L.s), true, theme.fg)
-        local line2 = string.format("%s  %s  星座表示: %s",
+        local font_size = math.floor(32 * L.s)
+        local line_y = math.floor(20 * L.s)
+        draw_text(bb, string.format("%s  %s  %s",
+            self.connected and "●" or "○",
             Logic.format_display(self.datetime),
-            Logic.format_rate(self.timerate),
-            self.state_source)
-        draw_text(bb, line2, math.floor(28 * L.s),
-            math.floor(78 * L.s), math.floor(30 * L.s), false,
-            theme.sub)
+            Logic.format_rate(self.timerate)),
+            math.floor(28 * L.s), line_y, font_size, true,
+            theme.fg)
+        if capacity then
+            local pct = string.format("%d%%%s", capacity,
+                charging and " 充電中" or "")
+            local pct_d = measure_text(pct, font_size, true)
+            local icon_w = math.floor(64 * L.s)
+            local icon_h = math.floor(32 * L.s)
+            local nub_w = math.floor(6 * L.s)
+            local pct_x = L.w - math.floor(28 * L.s) - pct_d.w
+            local icon_x = pct_x - math.floor(14 * L.s)
+                - nub_w - icon_w
+            local icon_y = line_y + math.floor(4 * L.s)
+            bb:paintBorder(icon_x, icon_y, icon_w, icon_h,
+                math.max(2, math.floor(3 * L.s)), theme.fg)
+            bb:paintRect(icon_x + icon_w,
+                icon_y + math.floor(icon_h / 4), nub_w,
+                math.floor(icon_h / 2), theme.fg)
+            local inner_w = icon_w - math.floor(8 * L.s)
+            local fill_w = Logic.battery_fill(capacity, inner_w)
+            if fill_w > 0 then
+                bb:paintRect(icon_x + math.floor(4 * L.s),
+                    icon_y + math.floor(4 * L.s), fill_w,
+                    icon_h - math.floor(8 * L.s), theme.fg)
+            end
+            draw_text(bb, pct, pct_x, line_y, font_size, true,
+                theme.fg)
+        end
         bb:paintRect(0, L.status_h, L.w, math.max(1,
             math.floor(2 * L.s)), theme.line)
         -- Buttons
@@ -1114,7 +1357,9 @@ function Frame:onTap(ges)
         if px >= b.x and px < b.x + b.w
             and py >= b.y and py < b.y + b.h then
             self.pressed = b.id
-            if self.tab == "settings" then
+            if self.tab == "settings"
+                and b.id:sub(1, 4) ~= "tab_"
+                and b.id ~= "refresh" and b.id ~= "close" then
                 self:_settings_action(b.id)
             else
                 self:_action(b.id)
@@ -1176,6 +1421,28 @@ function Frame:_settings_action(id)
                 end,
             })
         end
+    elseif id == "diag1" or id == "diag2" then
+        -- diagnostics display only
+    elseif id == "sky_culture_jp" then
+        UIManager:show(ConfirmBox:new{
+            text = "スカイカルチャーを日本式"
+                .. "（japanese_misato-art、藤井結び）へ"
+                .. "切り替えますか？\n"
+                .. "頻繁な切替は性能低下の原因になるため、"
+                .. "必要なときだけ実行してください。\n"
+                .. "現在の値: "
+                .. (self.sky_culture or "不明"),
+            ok_text = "切り替える",
+            cancel_text = "やめる",
+            ok_callback = function()
+                self:_send(
+                    Commands.set_sky_culture_japanese(),
+                    function()
+                        self.sky_culture =
+                            "japanese_misato-art"
+                    end)
+            end,
+        })
     elseif id == "conn_test" then
         self:_connection_test()
     elseif id == "update" then
