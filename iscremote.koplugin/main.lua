@@ -29,13 +29,17 @@ local logger = require("logger")
 local _ = require("gettext")
 
 -- Internal modules must be required while main.lua loads: the plugin
--- folder is only on package.path during that window.
-local Logic = require("logic")
-local Commands = require("commands")
+-- folder is only on package.path during that window. Module names
+-- carry the iscremote_ prefix because package.loaded is shared
+-- across plugins: a plain "logic" collides with astroframe's
+-- logic.lua and whichever loads first wins (seen on device
+-- 2026-12-17: black screen, format_display/RATES nil).
+local Logic = require("iscremote_logic")
+local Commands = require("iscremote_commands")
 local Client = require("isc_client")
 
 local Screen = Device.screen
-local VERSION = "0.1.0"
+local VERSION = "0.1.1"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 local DEFAULTS = {
@@ -737,6 +741,17 @@ function Frame:paintTo(bb, x, y)
     end)
     if not ok then
         logger.warn("iscremote paint failed:", err)
+        -- Never leave a black screen: show the error on white.
+        pcall(function()
+            bb:paintRect(0, 0, Screen:getWidth(),
+                Screen:getHeight(), Blitbuffer.COLOR_WHITE)
+            draw_text(bb, "iscremote 描画エラー", 40, 40, 36,
+                true, Blitbuffer.COLOR_BLACK)
+            draw_text(bb, tostring(err), 40, 110, 24,
+                false, Blitbuffer.COLOR_BLACK)
+            draw_text(bb, "画面タップで閉じる場合は電源ボタンでKOReaderを再起動",
+                40, 170, 24, false, Blitbuffer.COLOR_BLACK)
+        end)
     end
 end
 

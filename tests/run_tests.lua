@@ -4,8 +4,8 @@
 
 package.path = "iscremote.koplugin/?.lua;" .. package.path
 
-local Logic = require("logic")
-local Commands = require("commands")
+local Logic = require("iscremote_logic")
+local Commands = require("iscremote_commands")
 
 local failures = 0
 local function check(name, cond)

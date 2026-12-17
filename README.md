@@ -71,8 +71,8 @@ iscremote.koplugin/
   _meta.lua       名称・版数
   main.lua        画面・操作・自己アップデート
   isc_client.lua  HTTP通信（8090/8091、更新ダウンロード）
-  commands.lua    送信コードのホワイトリスト
-  logic.lua       純粋ロジック（解析・時刻計算・版数比較）
+  iscremote_commands.lua    送信コードのホワイトリスト
+  iscremote_logic.lua       純粋ロジック（解析・時刻計算・版数比較）
 tests/            ホスト側テスト
 SPEC.md           仕様書（決定事項と検証項目を含む）
 ```

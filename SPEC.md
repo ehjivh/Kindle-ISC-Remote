@@ -168,8 +168,8 @@ iscremote.koplugin/
   _meta.lua        … 名称・版数
   main.lua         … 画面と操作
   isc_client.lua   … HTTP通信（8090/8091）、状態取得と解析
-  commands.lua     … コマンド定義（ホワイトリスト）
-  logic.lua        … 状態モデル、倍率・時刻計算（単体テスト対象）
+  iscremote_commands.lua     … コマンド定義（ホワイトリスト）
+  iscremote_logic.lua        … 状態モデル、倍率・時刻計算（単体テスト対象）
   tests/           … logicのテスト
 ```
 

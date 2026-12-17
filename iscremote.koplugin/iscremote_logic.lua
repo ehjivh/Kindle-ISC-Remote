@@ -1,0 +1,245 @@
+--[[--
+Kindle ISC Remote -- pure logic (no KOReader dependencies).
+
+Command-independent helpers: version comparison, GitHub release
+parsing, ISC state-file parsing, defensive Stellarium status JSON
+parsing, and civil date/time arithmetic. Unit-tested on the host
+in tests/run_tests.lua.
+--]]--
+
+local Logic = {}
+
+Logic.ART_INTENSITIES = { 0.1, 0.2, 0.3, 0.4, 0.5 } -- ISC GUI levels 1-5
+Logic.RATES = { 1, 10, 60, 300 }
+
+--------------------------------------------------------------------------
+-- Versions / releases (adapted from astroframe)
+--------------------------------------------------------------------------
+
+function Logic.compare_versions(a, b)
+    local function parts(v)
+        local out = {}
+        for n in tostring(v):gsub("^v", ""):gmatch("%d+") do
+            out[#out + 1] = tonumber(n)
+        end
+        return out
+    end
+    local pa, pb = parts(a), parts(b)
+    for i = 1, math.max(#pa, #pb) do
+        local x, y = pa[i] or 0, pb[i] or 0
+        if x ~= y then
+            return x > y and 1 or -1
+        end
+    end
+    return 0
+end
+
+-- Extract tag and download URL from a GitHub releases/latest JSON
+-- body without a JSON parser. Prefers iscremote.koplugin.zip.
+function Logic.parse_release(json)
+    if type(json) ~= "string" then
+        return nil
+    end
+    local tag = json:match('"tag_name"%s*:%s*"([^"]+)"')
+    if not tag then
+        return nil
+    end
+    local url
+    for name, u in json:gmatch(
+        '"name"%s*:%s*"([^"]+)"[^}]-"browser_download_url"%s*:%s*"([^"]+)"') do
+        if name == "iscremote.koplugin.zip" then
+            url = u
+            break
+        end
+    end
+    if not url then
+        url = json:match('"zipball_url"%s*:%s*"([^"]+)"')
+    end
+    if not url then
+        return nil
+    end
+    return { tag = tag, url = url }
+end
+
+--------------------------------------------------------------------------
+-- ISC state file ("key,value" lines from core.output)
+--------------------------------------------------------------------------
+
+function Logic.parse_state_file(text)
+    local out = {}
+    if type(text) ~= "string" then
+        return out
+    end
+    for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+        local k, v = line:match("^%s*([^,]+),(.*)$")
+        if k then
+            out[k:gsub("%s+$", "")] = (v:gsub("^%s+", ""):gsub("%s+$", ""))
+        end
+    end
+    return out
+end
+
+-- "true"/"false" to boolean; anything else (incl. "unknown") is nil.
+function Logic.to_bool(v)
+    if v == true or v == "true" or v == "1" then return true end
+    if v == false or v == "false" or v == "0" then return false end
+    return nil
+end
+
+-- Map an art intensity (0.1..0.5) to the nearest GUI level 1..5.
+-- Returns 0 for nil/zero, nil for unparseable input.
+function Logic.art_level(intensity)
+    local v = tonumber(intensity)
+    if v == nil then return nil end
+    if v <= 0 then return 0 end
+    local best, best_diff = 1, math.huge
+    for i, level_v in ipairs(Logic.ART_INTENSITIES) do
+        local d = math.abs(v - level_v)
+        if d < best_diff then
+            best, best_diff = i, d
+        end
+    end
+    return best
+end
+
+--------------------------------------------------------------------------
+-- Civil date/time arithmetic (timezone-free; tables are local time)
+--------------------------------------------------------------------------
+
+-- Howard Hinnant's days-from-civil algorithm.
+local function days_from_civil(y, m, d)
+    y = m <= 2 and y - 1 or y
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local mp = (m + 9) % 12
+    local doy = math.floor((153 * mp + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4)
+        - math.floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+end
+
+local function civil_from_days(z)
+    z = z + 719468
+    local era = math.floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = math.floor((doe - math.floor(doe / 1460)
+        + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+    local y = yoe + era * 400
+    local doy = doe - (365 * yoe + math.floor(yoe / 4)
+        - math.floor(yoe / 100))
+    local mp = math.floor((5 * doy + 2) / 153)
+    local d = doy - math.floor((153 * mp + 2) / 5) + 1
+    local m = mp < 10 and mp + 3 or mp - 9
+    return { year = m <= 2 and y + 1 or y, month = m, day = d }
+end
+
+function Logic.parse_iso(s)
+    if type(s) ~= "string" then return nil end
+    local y, mo, d, h, mi, sec = s:match(
+        "(%d%d%d%d)-(%d%d)-(%d%d)[T ](%d%d):(%d%d):?(%d*)")
+    if not y then
+        y, mo, d = s:match("(%d%d%d%d)-(%d%d)-(%d%d)")
+        if not y then return nil end
+        h, mi, sec = "0", "0", "0"
+    end
+    return {
+        year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+        hour = tonumber(h), min = tonumber(mi),
+        sec = tonumber(sec) or 0,
+    }
+end
+
+function Logic.format_iso(t)
+    return string.format("%04d-%02d-%02dT%02d:%02d:%02d",
+        t.year, t.month, t.day, t.hour, t.min, t.sec or 0)
+end
+
+function Logic.format_display(t)
+    if not t then return "--" end
+    return string.format("%04d-%02d-%02d %02d:%02d",
+        t.year, t.month, t.day, t.hour, t.min)
+end
+
+function Logic.add_minutes(t, delta_min)
+    local days = days_from_civil(t.year, t.month, t.day)
+    local total = days * 1440 + t.hour * 60 + t.min + delta_min
+    local ndays = math.floor(total / 1440)
+    local rem = total - ndays * 1440
+    local date = civil_from_days(ndays)
+    date.hour = math.floor(rem / 60)
+    date.min = rem % 60
+    date.sec = t.sec or 0
+    return date
+end
+
+-- Same calendar day at 20:00 (D-05).
+function Logic.tonight20(t)
+    return {
+        year = t.year, month = t.month, day = t.day,
+        hour = 20, min = 0, sec = 0,
+    }
+end
+
+--------------------------------------------------------------------------
+-- Stellarium /api/main/status, parsed defensively.
+-- The exact field names are unverified (SPEC V-02), so several
+-- candidate keys are tried and missing data yields nil fields.
+--------------------------------------------------------------------------
+
+function Logic.parse_status(json)
+    local out = { datetime = nil, timerate = nil }
+    if type(json) ~= "string" or json == "" then
+        return out
+    end
+    for _, key in ipairs({ "local", "utc", "date", "time" }) do
+        local v = json:match('"' .. key .. '"%s*:%s*"([^"]+)"')
+        local dt = v and Logic.parse_iso(v)
+        if dt then
+            out.datetime = dt
+            break
+        end
+    end
+    for _, key in ipairs({ "timerate", "timeRate", "rate" }) do
+        local v = json:match('"' .. key .. '"%s*:%s*(-?[%d%.eE+%-]+)')
+        if v and tonumber(v) then
+            out.timerate = tonumber(v)
+            break
+        end
+    end
+    return out
+end
+
+function Logic.format_rate(rate)
+    if rate == nil then return "--" end
+    if rate == 0 then return "停止" end
+    if rate == math.floor(rate) then
+        return "×" .. string.format("%d", rate)
+    end
+    return "×" .. tostring(rate)
+end
+
+--------------------------------------------------------------------------
+-- Host settings validation
+--------------------------------------------------------------------------
+
+function Logic.trim(s)
+    if type(s) ~= "string" then return "" end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Accept an IPv4 address or a simple hostname; reject anything that
+-- could break out of a URL (spaces, slashes, credentials, ports).
+function Logic.valid_host(s)
+    s = Logic.trim(s)
+    if s == "" or #s > 253 then return false end
+    if s:match("^%d+%.%d+%.%d+%.%d+$") then
+        for octet in s:gmatch("%d+") do
+            if tonumber(octet) > 255 then return false end
+        end
+        return true
+    end
+    return s:match("^[%w][%w%-%.]*[%w]$") ~= nil
+        or s:match("^[%w]$") ~= nil
+end
+
+return Logic
