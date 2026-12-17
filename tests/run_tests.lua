@@ -28,12 +28,14 @@ for _, fn in ipairs({ "compare_versions", "parse_release",
     "parse_state_file", "to_bool", "art_level", "parse_iso",
     "format_iso", "add_minutes", "tonight20", "parse_status",
     "format_rate", "valid_host", "strip_za", "battery_fill",
-    "parse_star_labels" }) do
+    "parse_star_labels",
+    "japanese_defaults_needed",
+    "sky_culture_missing_suspected" }) do
     check("Logic." .. fn .. " defined", type(Logic[fn]) == "function")
 end
 for _, fn in ipairs({ "lines", "labels", "boundaries", "art",
     "timerate", "set_date", "shift_relative", "state_query",
-    "state_filename", "set_sky_culture_japanese",
+    "state_filename", "apply_japanese_defaults",
     "light_pollution_steps", "star_label_steps",
     "solar_off_steps" }) do
     check("Commands." .. fn .. " defined",
@@ -246,8 +248,37 @@ local diag = Logic.parse_state_file(
     .. "FlagIsolateSelected,false\n")
 eq("diag sky culture", diag.SkyCulture, "japanese_misato-art")
 eq("diag isolate", Logic.to_bool(diag.FlagIsolateSelected), false)
-eq("cmd sky culture", Commands.set_sky_culture_japanese(),
-    'core.setSkyCulture("japanese_misato-art");')
+eq("cmd japanese defaults", Commands.apply_japanese_defaults(),
+    'core.setSkyCulture("japanese_misato-art");'
+    .. ' ConstellationMgr.setFlagIsolateSelected(false);')
+-- v0.3.1: auto-apply decision + missing-culture suspicion
+eq("defaults needed modern",
+    Logic.japanese_defaults_needed("modern", true, false), true)
+eq("defaults needed isolate only",
+    Logic.japanese_defaults_needed(
+        "japanese_misato-art", true, false), true)
+eq("defaults not needed japanese",
+    Logic.japanese_defaults_needed(
+        "japanese_misato-art", false, false), false)
+eq("defaults not resent",
+    Logic.japanese_defaults_needed("modern", true, true), false)
+eq("defaults wait unknown sky",
+    Logic.japanese_defaults_needed(nil, true, false), false)
+eq("defaults wait unknown literal",
+    Logic.japanese_defaults_needed("unknown", true, false),
+    false)
+eq("missing suspected after 2 readbacks",
+    Logic.sky_culture_missing_suspected("modern", true, 2),
+    true)
+eq("missing not suspected after 1 readback",
+    Logic.sky_culture_missing_suspected("modern", true, 1),
+    false)
+eq("missing not suspected when japanese",
+    Logic.sky_culture_missing_suspected(
+        "japanese_misato-art", true, 5), false)
+eq("missing not suspected before send",
+    Logic.sky_culture_missing_suspected("modern", false, 5),
+    false)
 eq("light pollution on file",
     Commands.light_pollution_steps(true)[1].run,
     "setLightPollution.ssc")

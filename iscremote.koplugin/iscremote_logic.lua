@@ -262,6 +262,46 @@ function Logic.battery_fill(capacity, inner_w)
     return math.floor(inner_w * cap / 100 + 0.5)
 end
 
+--------------------------------------------------------------------------
+-- Japanese sky culture defaults (v0.3.1)
+--
+-- Japanese constellation lines (藤井結び) are the default: on
+-- connect, if the readback sky culture is not
+-- japanese_misato-art or isolate-selected is on, the defaults are
+-- applied once per connection. Frequent setSkyCulture calls
+-- degrade performance (localInitSettings.ssc warning), so this
+-- is never repeated on every poll.
+--------------------------------------------------------------------------
+
+Logic.JAPANESE_SKY_CULTURE = "japanese_misato-art"
+
+local function sky_culture_known(sky)
+    return type(sky) == "string" and sky ~= ""
+        and sky ~= "unknown"
+end
+
+-- True when the Japanese defaults should be sent now. Waits for
+-- a known sky-culture readback; isolate alone does not trigger
+-- before that, so the two settings are applied in one send.
+function Logic.japanese_defaults_needed(sky, isolate, sent)
+    if sent then return false end
+    if not sky_culture_known(sky) then return false end
+    return sky ~= Logic.JAPANESE_SKY_CULTURE or isolate == true
+end
+
+-- True when the defaults were sent but repeated readbacks still
+-- show another sky culture: the japanese_misato-art culture is
+-- probably not installed on the host (unconfirmed; the settings
+-- tab says so as a possibility, not a fact). Two readbacks are
+-- required so a slow apply is not misreported.
+function Logic.sky_culture_missing_suspected(sky, sent,
+        verify_readbacks)
+    if not sent then return false end
+    if (tonumber(verify_readbacks) or 0) < 2 then return false end
+    return sky_culture_known(sky)
+        and sky ~= Logic.JAPANESE_SKY_CULTURE
+end
+
 -- Parse _tmp_starLabels.isc.txt ("name,id" lines, as read by the
 -- ISC GUI get_data_from_iscserv). Keys include language variants
 -- such as "Vega.ja" and ruby variants "Vega.ja^". Only numeric

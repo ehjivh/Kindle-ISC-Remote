@@ -271,12 +271,17 @@ end
 -- Code strings from ISC misato-gui.tcl (2026-12-17).
 --------------------------------------------------------------------------
 
--- ISC default sky culture. Sent only from the settings-tab
--- button after confirmation: frequent switching degrades
--- performance (localInitSettings.ssc warning), so this is never
--- sent automatically.
-function Commands.set_sky_culture_japanese()
+-- Japanese defaults, applied automatically once per connection
+-- when the readback differs (v0.3.1; no manual switch button).
+-- Same code as ISC initialization (localInitSettings.ssc with
+-- localConfig.ssc sky_culture_id="japanese_misato-art", plus
+-- setFlagIsolateSelected(false)): with isolate on and nothing
+-- selected, no constellation lines show at all. Frequent
+-- setSkyCulture calls degrade performance, so the caller sends
+-- this at most once per connection.
+function Commands.apply_japanese_defaults()
     return 'core.setSkyCulture("japanese_misato-art");'
+        .. ' ConstellationMgr.setFlagIsolateSelected(false);'
 end
 
 -- GUI 光害・太陽系 ON / Off buttons.

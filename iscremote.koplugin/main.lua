@@ -40,7 +40,7 @@ local Client = require("isc_client")
 local Data = require("iscremote_data")
 
 local Screen = Device.screen
-local VERSION = "0.3.0"
+local VERSION = "0.3.1"
 local UPDATE_REPO = "ehjivh/Kindle-ISC-Remote"
 
 local DEFAULTS = {
@@ -199,6 +199,11 @@ function Frame:init()
     -- top bar keeps just datetime, rate and battery.
     self.sky_culture = nil
     self.isolate_selected = nil
+    -- Japanese defaults auto-apply state (v0.3.1): sent at most
+    -- once per connection, then verified by later readbacks.
+    self.sky_apply_sent = false
+    self.sky_verify_readbacks = 0
+    self.sky_missing_suspected = false
     -- Star label ids from 8091 _tmp_starLabels.isc.txt, fetched
     -- on connect; assumed selection per star name.
     self.star_label_ids = nil
@@ -352,6 +357,14 @@ function Frame:_host()
 end
 
 function Frame:_connect()
+    -- A new connection may apply the Japanese defaults once
+    -- again; stale diagnostics from another host must not
+    -- trigger or mask that.
+    self.sky_culture = nil
+    self.isolate_selected = nil
+    self.sky_apply_sent = false
+    self.sky_verify_readbacks = 0
+    self.sky_missing_suspected = false
     local host = self:_host()
     if not host then
         self.connected = false
@@ -533,6 +546,40 @@ function Frame:_apply_state_file(text)
         self.state_source = "一部実測"
     else
         self.state_source = "想定"
+    end
+    self:_maybe_apply_japanese_defaults()
+end
+
+-- Japanese sky culture is the default (v0.3.1): when the first
+-- readback of a connection shows another sky culture or
+-- isolate-selected on, apply the ISC initialization defaults
+-- once. Never resent on later polls (setSkyCulture is costly);
+-- if repeated readbacks still show another culture, the
+-- settings tab reports that japanese_misato-art may not be
+-- installed on the host.
+function Frame:_maybe_apply_japanese_defaults()
+    if not self.remote_id or not self:_host() then return end
+    if self.sky_apply_sent then
+        if self.sky_culture == Logic.JAPANESE_SKY_CULTURE then
+            self.sky_missing_suspected = false
+        elseif self.sky_culture ~= nil then
+            self.sky_verify_readbacks =
+                self.sky_verify_readbacks + 1
+            self.sky_missing_suspected =
+                Logic.sky_culture_missing_suspected(
+                    self.sky_culture, true,
+                    self.sky_verify_readbacks)
+        end
+        return
+    end
+    if Logic.japanese_defaults_needed(self.sky_culture,
+            self.isolate_selected, false) then
+        self.sky_apply_sent = true
+        self.sky_verify_readbacks = 0
+        logger.warn("iscremote applying Japanese defaults,",
+            "sky culture was", self.sky_culture,
+            "isolate", self.isolate_selected)
+        self:_send(Commands.apply_japanese_defaults())
     end
 end
 
@@ -815,7 +862,20 @@ function Frame:_action(id)
             self:_connect()
         end
     elseif id == "close" then
-        self:close()
+        -- Confirm before closing: an accidental tap during a
+        -- show would lose the remote (2026-12-17 instruction).
+        self.pressed = nil
+        UIManager:show(ConfirmBox:new{
+            text = "ISCリモコンを閉じますか？",
+            ok_text = "閉じる",
+            cancel_text = "やめる",
+            ok_callback = function() self:close() end,
+            cancel_callback = function()
+                self.pressed = nil
+                UIManager:setDirty(self, "full")
+            end,
+        })
+        UIManager:setDirty(self, "ui")
     end
 end
 
@@ -937,14 +997,16 @@ function Frame:_buttons()
     local s = math.min(w / 1448, h / 1072)
     local margin = math.floor(28 * s)
     local gap = math.floor(16 * s)
-    local status_h = math.floor(76 * s) -- one line (v0.3.0)
+    local status_h = math.floor(94 * s) -- one line; divider
+    -- sits below the glyphs (v0.3.1, was overlapping)
     local tab_h = math.floor(84 * s)
     local bottom_h = math.floor(96 * s)
     local buttons = {}
-    local function add(id, label, x, y, bw, bh, active)
+    local headings = {}
+    local function add(id, label, x, y, bw, bh, active, kind)
         buttons[#buttons + 1] = {
             id = id, label = label, x = x, y = y, w = bw, h = bh,
-            active = active or false,
+            active = active or false, kind = kind,
         }
     end
     -- Tab bar under the status bar.
@@ -970,7 +1032,8 @@ function Frame:_buttons()
             local row = math.floor((i - 1) / cols)
             add(it.id, it.label,
                 x0 + (bw + gap) * col,
-                y0 + (bh + gap) * row, bw, bh, it.active)
+                y0 + (bh + gap) * row, bw, bh, it.active,
+                it.kind)
         end
         return y0 + area_h
     end
@@ -980,8 +1043,10 @@ function Frame:_buttons()
     if self.tab == "settings" then
         local y = content_y
         local hosts = self.settings:get("hosts")
-        -- hosts + 7 fixed rows must fit the content area
-        local nrows = #hosts + 7
+        -- hosts + fixed rows must fit the content area; the
+        -- sky-culture warning row appears only when suspected
+        local nrows = #hosts + 6
+            + (self.sky_missing_suspected and 1 or 0)
         local row_h = math.min(math.floor(92 * s),
             math.floor((content_h - gap * (nrows - 1)) / nrows))
         local _, active_i = self.settings:active()
@@ -1031,12 +1096,12 @@ function Frame:_buttons()
             self.isolate_selected == nil and "不明"
                 or (self.isolate_selected and "ON" or "OFF")),
             margin, y, content_w, row_h)
-        y = y + row_h + gap
-        add("sky_culture_jp",
-            "日本式スカイカルチャーへ切替"
-                .. "（japanese_misato-art）",
-            margin, y, content_w, row_h,
-            self.sky_culture == "japanese_misato-art")
+        if self.sky_missing_suspected then
+            y = y + row_h + gap
+            add("diag3", "日本式スカイカルチャーがホストに"
+                .. "未導入の可能性（ISCのセットアップが必要）",
+                margin, y, content_w, row_h)
+        end
     elseif self.tab == "general" and self.general_page == 1 then
         local left_w = math.floor((content_w - gap) * 0.52)
         local right_x = margin + left_w + gap
@@ -1205,73 +1270,136 @@ function Frame:_buttons()
         y = y + lrow_h + gap
         add("const_none", "星座 全解除", margin, y, left_w,
             lrow_h)
-        -- Right side: whole-set buttons, constellations, then
-        -- asterisms + stars in one grid.
-        local top_h = math.floor(76 * s)
+        -- Right side (v0.3.1): whole-set buttons, then three
+        -- headed groups so constellations, asterisms and stars
+        -- are distinguishable at a glance: heading rows, a
+        -- double border + ＊ mark for asterisms, a ★ mark for
+        -- stars. Selection still shows as inversion.
+        local top_h = math.floor(64 * s)
         local top_w = math.floor((right_w - gap) / 2)
         add("const_all", "全88", right_x, content_y,
             top_w, top_h)
         add("const_zodiac", "黄道12",
             right_x + top_w + gap, content_y, top_w, top_h)
-        local rest_y = content_y + top_h + gap
-        local rest_h = content_h - top_h - gap
-        local const_rows = math.ceil(
-            #season.constellations / 4)
-        local other_items = {}
-        for i, ast in ipairs(season.asterisms) do
-            other_items[#other_items + 1] = {
-                id = "ast_" .. self.tab .. "_" .. i,
-                label = Logic.strip_za(ast.ja),
-                active = self.aster_selected[ast.name]
-                    or false,
-            }
-        end
-        for i, star in ipairs(season.stars) do
-            other_items[#other_items + 1] = {
-                id = "star_" .. self.tab .. "_" .. i,
-                label = star.ja,
-                active = self.star_selected[star.name]
-                    or false,
-            }
-        end
-        local other_rows = math.ceil(#other_items / 4)
-        local unit_h = math.floor(
-            (rest_h - gap * (const_rows + other_rows - 1))
-                / (const_rows + other_rows))
-        local const_h = unit_h * const_rows
-            + gap * (const_rows - 1)
-        local items = {}
+        local g2 = math.floor(10 * s)
+        local head_h = math.floor(32 * s)
+        local const_items, aster_items, star_items = {}, {}, {}
         for i, c in ipairs(season.constellations) do
-            items[#items + 1] = {
+            const_items[#const_items + 1] = {
                 id = "const_" .. self.tab .. "_" .. i,
                 label = Logic.strip_za(c.ja),
                 active = self:_const_selected(c),
+                kind = "constellation",
             }
         end
-        grid(items, 4, rest_y, const_h, right_x, right_w)
-        grid(other_items, 4, rest_y + const_h + gap,
-            rest_h - const_h - gap, right_x, right_w)
+        for i, ast in ipairs(season.asterisms) do
+            aster_items[#aster_items + 1] = {
+                id = "ast_" .. self.tab .. "_" .. i,
+                label = "＊" .. Logic.strip_za(ast.ja),
+                active = self.aster_selected[ast.name]
+                    or false,
+                kind = "asterism",
+            }
+        end
+        for i, star in ipairs(season.stars) do
+            star_items[#star_items + 1] = {
+                id = "star_" .. self.tab .. "_" .. i,
+                label = "★" .. star.ja,
+                active = self.star_selected[star.name]
+                    or false,
+                kind = "star",
+            }
+        end
+        local groups = {
+            { head = "星座", items = const_items, cols = 4 },
+            { head = "＊ アステリズム", items = aster_items,
+              cols = 4 },
+            { head = "★ 恒星（一等星）", items = star_items,
+              cols = 5 },
+        }
+        local total_rows = 0
+        for _, g in ipairs(groups) do
+            g.rows = math.ceil(#g.items / g.cols)
+            total_rows = total_rows + g.rows
+        end
+        local rest_y = content_y + top_h + gap
+        local rest_h = content_h - top_h - gap
+        -- headings + gaps between every row/block
+        local fixed = #groups * head_h
+            + g2 * (total_rows + #groups)
+        local unit_h = math.floor(
+            (rest_h - fixed) / total_rows)
+        local y2 = rest_y
+        for _, g in ipairs(groups) do
+            headings[#headings + 1] = {
+                text = g.head, x = right_x, y = y2,
+                w = right_w, h = head_h,
+            }
+            y2 = y2 + head_h + g2
+            local gh = unit_h * g.rows + g2 * (g.rows - 1)
+            -- grid() uses the outer gap; emulate g2 by passing
+            -- a taller area is wrong, so place items directly.
+            local bw = math.floor(
+                (right_w - g2 * (g.cols - 1)) / g.cols)
+            for i, it in ipairs(g.items) do
+                local col = (i - 1) % g.cols
+                local row = math.floor((i - 1) / g.cols)
+                add(it.id, it.label,
+                    right_x + (bw + g2) * col,
+                    y2 + (unit_h + g2) * row,
+                    bw, unit_h, it.active, it.kind)
+            end
+            y2 = y2 + gh + g2
+        end
     end
 
-    -- Bottom bar
+    -- Bottom bar. Refresh is an icon button (v0.3.1); the
+    -- freed width goes to the other buttons.
     local by = h - bottom_h - margin
+    local icon_w = math.floor(112 * s)
     if self.tab == "general" then
-        local bw = math.floor((content_w - gap * 2) / 3)
+        local rest = content_w - icon_w - gap * 2
+        local page_w = math.floor(rest * 0.52)
         add("general_page",
             self.general_page == 1
                 and "一般 2ページ目へ" or "一般 1ページ目へ",
-            margin, by, bw, bottom_h)
-        add("refresh", "状態を再取得",
-            margin + bw + gap, by, bw, bottom_h)
+            margin, by, page_w, bottom_h)
+        add("refresh", "", margin + page_w + gap, by,
+            icon_w, bottom_h, false, "icon")
         add("close", "閉じる",
-            margin + (bw + gap) * 2, by, bw, bottom_h)
+            margin + page_w + gap + icon_w + gap, by,
+            rest - page_w, bottom_h)
     else
-        local bw = math.floor((content_w - gap) / 2)
-        add("refresh", "状態を再取得", margin, by, bw, bottom_h)
-        add("close", "閉じる",
-            margin + bw + gap, by, bw, bottom_h)
+        add("refresh", "", margin, by, icon_w, bottom_h,
+            false, "icon")
+        add("close", "閉じる", margin + icon_w + gap, by,
+            content_w - icon_w - gap, bottom_h)
     end
-    return buttons, { w = w, h = h, s = s, status_h = status_h }
+    return buttons, { w = w, h = h, s = s,
+        status_h = status_h, headings = headings }
+end
+
+-- Circular-arrow refresh icon, drawn (not a font glyph, so it
+-- cannot go missing in the device font).
+local function draw_refresh_icon(bb, cx, cy, r, color, s)
+    local dot = math.max(3, math.floor(7 * s))
+    for deg = -60, 240, 6 do
+        local rad = math.rad(deg)
+        local px = cx + math.cos(rad) * r
+        local py = cy + math.sin(rad) * r
+        bb:paintRect(math.floor(px - dot / 2),
+            math.floor(py - dot / 2), dot, dot, color)
+    end
+    -- Arrowhead at the top-right end of the arc.
+    local hx = cx + math.cos(math.rad(-60)) * r
+    local hy = cy + math.sin(math.rad(-60)) * r
+    local ah = math.floor(20 * s)
+    for i = 0, ah, 2 do
+        bb:paintRect(math.floor(hx - i),
+            math.floor(hy - i * 0.4), dot, dot, color)
+        bb:paintRect(math.floor(hx + i * 0.4),
+            math.floor(hy + i), dot, dot, color)
+    end
 end
 
 function Frame:paintTo(bb, x, y)
@@ -1286,7 +1414,7 @@ function Frame:paintTo(bb, x, y)
         -- live on the settings tab.
         local capacity, charging = battery_info()
         local font_size = math.floor(32 * L.s)
-        local line_y = math.floor(20 * L.s)
+        local line_y = math.floor(18 * L.s)
         draw_text(bb, string.format("%s  %s  %s",
             self.connected and "●" or "○",
             Logic.format_display(self.datetime),
@@ -1303,7 +1431,7 @@ function Frame:paintTo(bb, x, y)
             local pct_x = L.w - math.floor(28 * L.s) - pct_d.w
             local icon_x = pct_x - math.floor(14 * L.s)
                 - nub_w - icon_w
-            local icon_y = line_y + math.floor(4 * L.s)
+            local icon_y = line_y + math.floor(6 * L.s)
             bb:paintBorder(icon_x, icon_y, icon_w, icon_h,
                 math.max(2, math.floor(3 * L.s)), theme.fg)
             bb:paintRect(icon_x + icon_w,
@@ -1316,11 +1444,23 @@ function Frame:paintTo(bb, x, y)
                     icon_y + math.floor(4 * L.s), fill_w,
                     icon_h - math.floor(8 * L.s), theme.fg)
             end
-            draw_text(bb, pct, pct_x, line_y, font_size, true,
+            -- Percent sits a little higher than the datetime
+            -- baseline, aligned with the battery icon.
+            draw_text(bb, pct, pct_x,
+                line_y - math.floor(6 * L.s), font_size, true,
                 theme.fg)
         end
         bb:paintRect(0, L.status_h, L.w, math.max(1,
             math.floor(2 * L.s)), theme.line)
+        -- Group headings (seasonal tabs, v0.3.1)
+        for _, hd in ipairs(L.headings or {}) do
+            draw_text(bb, hd.text, hd.x,
+                hd.y + math.floor(2 * L.s),
+                math.floor(26 * L.s), true, theme.fg)
+            bb:paintRect(hd.x, hd.y + hd.h - math.max(1,
+                math.floor(2 * L.s)), hd.w, math.max(1,
+                math.floor(2 * L.s)), theme.line)
+        end
         -- Buttons
         for _, b in ipairs(buttons) do
             local active = b.active or self.pressed == b.id
@@ -1329,9 +1469,23 @@ function Frame:paintTo(bb, x, y)
             bb:paintRect(b.x, b.y, b.w, b.h, bg)
             bb:paintBorder(b.x, b.y, b.w, b.h,
                 math.max(2, math.floor(3 * L.s)), theme.fg)
-            draw_centered_fit(bb, b.label, b.x + b.w / 2,
-                b.y + b.h / 2, b.w - math.floor(20 * L.s),
-                math.floor(34 * L.s), true, fg)
+            if b.kind == "asterism" then
+                -- Double border distinguishes asterisms from
+                -- constellations in both themes.
+                local inset = math.floor(7 * L.s)
+                bb:paintBorder(b.x + inset, b.y + inset,
+                    b.w - inset * 2, b.h - inset * 2,
+                    math.max(1, math.floor(2 * L.s)), fg)
+            end
+            if b.kind == "icon" then
+                draw_refresh_icon(bb, b.x + b.w / 2,
+                    b.y + b.h / 2, math.floor(26 * L.s), fg,
+                    L.s)
+            else
+                draw_centered_fit(bb, b.label, b.x + b.w / 2,
+                    b.y + b.h / 2, b.w - math.floor(20 * L.s),
+                    math.floor(34 * L.s), true, fg)
+            end
         end
     end)
     if not ok then
@@ -1421,28 +1575,8 @@ function Frame:_settings_action(id)
                 end,
             })
         end
-    elseif id == "diag1" or id == "diag2" then
+    elseif id == "diag1" or id == "diag2" or id == "diag3" then
         -- diagnostics display only
-    elseif id == "sky_culture_jp" then
-        UIManager:show(ConfirmBox:new{
-            text = "スカイカルチャーを日本式"
-                .. "（japanese_misato-art、藤井結び）へ"
-                .. "切り替えますか？\n"
-                .. "頻繁な切替は性能低下の原因になるため、"
-                .. "必要なときだけ実行してください。\n"
-                .. "現在の値: "
-                .. (self.sky_culture or "不明"),
-            ok_text = "切り替える",
-            cancel_text = "やめる",
-            ok_callback = function()
-                self:_send(
-                    Commands.set_sky_culture_japanese(),
-                    function()
-                        self.sky_culture =
-                            "japanese_misato-art"
-                    end)
-            end,
-        })
     elseif id == "conn_test" then
         self:_connection_test()
     elseif id == "update" then

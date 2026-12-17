@@ -171,12 +171,28 @@ frame:onTap({ pos = { x = target.x + 5, y = target.y + 5 } })
 print("after tap assumed lines:", frame.assumed.lines)
 assert(frame.assumed.lines == false)
 
--- v0.3.0: diagnostics apply + seasonal layout ids
+-- v0.3.0 diagnostics + v0.3.1 Japanese-defaults auto-apply
+frame.remote_id = 1
 frame.seq = 6
 frame:_apply_state_file("Seq,6\nSkyCulture,modern\n"
     .. "FlagIsolateSelected,true\n")
 assert(frame.sky_culture == "modern")
 assert(frame.isolate_selected == true)
+assert(frame.sky_apply_sent == true,
+    "japanese defaults auto-applied once")
+assert(frame.sky_missing_suspected == false)
+-- Still modern on the next two readbacks: missing suspected,
+-- and never resent.
+frame.seq = 7
+frame:_apply_state_file("Seq,7\nSkyCulture,modern\n"
+    .. "FlagIsolateSelected,false\n")
+assert(frame.sky_missing_suspected == false,
+    "one readback is not enough")
+frame.seq = 8
+frame:_apply_state_file("Seq,8\nSkyCulture,modern\n"
+    .. "FlagIsolateSelected,false\n")
+assert(frame.sky_missing_suspected == true,
+    "missing culture suspected after two readbacks")
 for _, tab in ipairs({ "spring", "summer", "autumn",
         "winter" }) do
     frame.tab = tab
@@ -196,6 +212,17 @@ for _, tab in ipairs({ "spring", "summer", "autumn",
     assert(seen["const_" .. tab .. "_1"].x > 400,
         tab .. " constellations on right")
     assert(seen["star_" .. tab .. "_1"], tab .. " stars")
+    -- v0.3.1: group kinds + markers distinguish the three
+    assert(seen["const_" .. tab .. "_1"].kind
+        == "constellation", tab .. " constellation kind")
+    assert(seen["ast_" .. tab .. "_1"].kind == "asterism"
+        and seen["ast_" .. tab .. "_1"].label:sub(1, 3)
+            == "＊", tab .. " asterism mark")
+    assert(seen["star_" .. tab .. "_1"].kind == "star"
+        and seen["star_" .. tab .. "_1"].label:sub(1, 3)
+            == "★", tab .. " star mark")
+    assert(seen["refresh"].kind == "icon"
+        and seen["refresh"].w < 200, tab .. " refresh icon")
     assert(seen["stars_" .. tab .. "_all"], tab .. " stars all")
     print(tab, "seasonal layout ok")
 end
@@ -211,7 +238,10 @@ frame:paintTo(bb, 0, 0)
 local sseen = {}
 for _, b in ipairs(frame._buttons_cache) do sseen[b.id] = b end
 assert(sseen["diag1"] and sseen["diag2"]
-    and sseen["sky_culture_jp"], "settings diagnostics")
+    and sseen["diag3"], "settings diagnostics + warning")
+assert(not sseen["sky_culture_jp"],
+    "manual sky-culture switch button removed")
+print("warning:", sseen["diag3"].label)
 print("diagnostics:", sseen["diag2"].label)
 frame.tab = "general"
 

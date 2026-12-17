@@ -1,7 +1,7 @@
 # Kindle ISC Remote 仕様書 v0.4
 
 - 作成日: 2026-12-17
-- 状態: D-01〜D-08決定済み（2026-12-17）。v0.1.2で接続・状態実測を実機確認済み。v0.2.0でISC GUI準拠のタブ式へ拡張し、v0.3.0で画面再構成（1行バー、季節タブ左右配置、一等星、光害・太陽系、スカイカルチャー診断）を行った。拡張分は実機未検証
+- 状態: D-01〜D-08決定済み（2026-12-17）。v0.1.2で接続・状態実測を実機確認済み。v0.2.0でISC GUI準拠のタブ式へ拡張し、v0.3.0で画面再構成（1行バー、季節タブ左右配置、一等星、光害・太陽系、スカイカルチャー診断）を行い、v0.3.1で日本式スカイカルチャーの接続時自動適用・季節タブのグループ区別・更新アイコン・閉じる確認を入れた。拡張分は実機未検証
 - 対象: Kindle Paperwhite（PW3、第7世代、KOReader導入済み）＋ Interstellar Console（ISC）稼働環境
 - 前提として確認済みの事実は §2 に、推測・未検証は §11 に分けて記す
 
@@ -197,8 +197,16 @@ ISC公式GUIのタブ（一般／星座・春夏秋冬／天体／情報／設�
 - 季節タブはISC GUIの季節フレームに合わせ、左側に星座線・星座名・星座絵（Off/1〜5）・境界線・一等星全ON/OFF・星座全解除を縦に置き、右側に全88・黄道12、個別星座、アステリズムと季節の一等星を置く。
 - 一等星はISC GUIの季節別星ラベル（update_star_labels_by_group の group_spring 等、春9・夏6・秋5・冬11）を使う。ラベルIDは接続時に8091の `_tmp_starLabels.isc.txt` を読み、GUIの update_star_labels（日本語経路）どおり全変種を消してから `.ja` 変種を表示する。ルビ変種（.ja^）はホスト側フラグ依存のため使わない。IDが取得できない場合はその旨を表示し、送信しない。Kindle側でラベルを再生成はしない。
 - 一般タブ1ページ目に「光害・太陽系」ON/OFF（setLightPollution.ssc / unsetLightPollution.ssc ＋ setLandscape.ssc）、太陽系ON/OFF（setSolarSystem.ssc / unsetSolarSystem.ssc 等）、「太陽系OFF」（GUI unset_solarsystem の引数付き形: 太陽系ラベル消去＋unsetSolarSystemLightPollution.ssc＋setLandscape.ssc）を置く。
-- 星座線が出ない問題への対応: 送出コードはGUIと同一の ConstellationMgr.setFlagLines(true) のみとし、isolate は勝手に変更しない。状態取得へ SkyCulture（core.getSkyCulture()）と FlagIsolateSelected（getFlagIsolateSelected、例外捕捉付き）を追加し、設定タブに診断表示する。設定タブの「日本式スカイカルチャーへ切替」ボタンは確認ダイアログ（頻繁な切替は性能低下、という注意付き）を経て core.setSkyCulture("japanese_misato-art") を送る。自動では送らない。
+- 星座線が出ない問題への対応: 送出コードはGUIと同一の ConstellationMgr.setFlagLines(true) のみである。状態取得へ SkyCulture（core.getSkyCulture()）と FlagIsolateSelected（getFlagIsolateSelected、例外捕捉付き）を追加し、設定タブに診断表示する。実機診断（2026-12-17）でスカイカルチャー modern・isolate ON が確定し、手動切替ボタンでも切り替わらなかった。送出コードはISC初期化と同一のため、ホストに japanese_misato-art が未導入の可能性が高い（未確定）。
 - 個別星座・アステリズムの選択状態はKindle側の想定表示であり、読み戻しはしない。新規表示フラグのうち、状態取得コードへ追加したゲッター（風景・天の川光量・恒星/太陽系名称量・惑星サイズ・DSO量）で読めたものだけ実値へ寄せ、星座表示の出所表示（実測／一部実測／想定）の判定は従来の4項目のまま変えない。
+
+## 10.7 日本式既定と画面調整（v0.3.1）
+
+- 日本式を既定とし、手動の切替ボタンは廃する。接続後、最初の状態読み戻しでスカイカルチャーが japanese_misato-art でない、または isolate が ON の場合、ISC初期化と同一の core.setSkyCulture("japanese_misato-art") と ConstellationMgr.setFlagIsolateSelected(false) を接続ごとに1回だけ自動送出する。ポーリングごとの再送はしない（頻繁な切替は性能低下のため）。
+- 自動適用後も読み戻し2回連続でスカイカルチャーが japanese_misato-art にならない場合は、設定タブ診断に「日本式スカイカルチャーがホストに未導入の可能性（ISCのセットアップが必要）」と表示する。断定はしない。
+- 最上部の区切り線が文字と重なっていたため、状態行の高さを確保して線を文字の下へ離し、電池パーセントは電池マークに合わせて少し上げる。
+- 季節タブ右側は「星座」「＊ アステリズム」「★ 恒星（一等星）」の見出し行で分け、アステリズムは二重枠＋＊、恒星は★で区別する。選択中表示（反転）とは混同しない形とし、ダーク／ライト両テーマで判別できるようにする。
+- 「状態を再取得」は描画した回転矢印のアイコンボタンとし、空いた幅は他ボタンへ回す。「閉じる」は誤タップ防止のため確認ダイアログを出す。
 
 ## 11. 決定事項と検証項目
 
@@ -229,7 +237,7 @@ ISC公式GUIのタブ（一般／星座・春夏秋冬／天体／情報／設�
 - V-11: 学名／通称両送りの実効性（ホスト版により片方が無効になること、両方効いて二重選択にならないこと）。
 - V-12: 新規表示フラグ（大気・霧・方角・座標線・DSO等）とscripts/run実行の実機反映。
 - V-10: タップからStellarium反映までの遅延実測（目標: 体感で1秒以内）。
-- V-13: スカイカルチャー診断（core.getSkyCulture の戻り値）と「日本式へ切替」の実効性。日本式星座線が出ない原因がスカイカルチャーか isolate かを切り分ける。
+- V-13: 接続時自動適用後に日本式（japanese_misato-art）になるか。ホストに同スカイカルチャーが導入されているかを含め、実機確認が残る。診断の modern・isolate ON は2026-12-17に実機確定済みである。
 - V-14: 一等星ラベル（_tmp_starLabels.isc.txt の取得と LabelMgr.setLabelShow の反映）、光害・太陽系OFFのスクリプト実行の実機反映。
 
 ## 12. 開発段階と受け入れ基準
